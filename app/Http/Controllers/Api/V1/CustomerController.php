@@ -50,6 +50,10 @@ class CustomerController extends Controller
         }
 
         $customerIds = collect(array_merge($jobCustomerIds, $others))->filter()->unique();
+        // Customers the shop removed stay hidden until they book or order again (see withoutRemoved()).
+        if (! $request->boolean('all')) {
+            $customerIds = $this->withoutRemoved($store, $customerIds);
+        }
         // "Customer no. 3" means the shop's third customer across the whole shop (not the branch being viewed); the user
         // id is shared with every shop, owner and staff account.
         $shopNumbers = collect(array_merge(
@@ -198,6 +202,31 @@ class CustomerController extends Controller
     }
 
     /**
+     * The same measurement history for the shop the signed-in owner or staff member belongs to (no {store} in the
+     * path). Only that shop's own records are read.
+     */
+    public function customerMeasurements(Request $request, User $customer): JsonResponse
+    {
+        $store = $request->user()->stores()->first() ?? $request->user()->staffProfile?->store;
+        if (! $store) {
+            return response()->json(['message' => 'Store not found'], 404);
+        }
+
+        JobMeasurementSync::syncForCustomer($store, $customer->id);
+
+        $measurements = $store->measurements()
+            ->where('customer_id', $customer->id)
+            ->with('customer:id,name,email,contact_email')
+            ->latest()
+            ->get();
+
+        return response()->json([
+            'success' => true,
+            'data' => $measurements,
+        ]);
+    }
+
+    /**
      * One customer's measurement history (every version of every profile), for the Client Book's
      * detail screen. Backfills first, like show() above.
      */
@@ -320,11 +349,23 @@ class CustomerController extends Controller
         // pivot row the way a plain sync() would.
         // Added on the Customers page: they are on the list now. Added from a visit or an order form: they are someone the
         // shop can pick, and join the list when an order is made for them.
-        $pivot = ['notes' => $validated['notes'] ?? null];
+        // Adding a removed customer again brings them back (removed_at cleared).
+        $pivot = ['notes' => $validated['notes'] ?? null, 'removed_at' => null];
         if ($request->boolean('add_to_list')) {
             $pivot['listed_at'] = now();
         }
         $store->customers()->syncWithoutDetaching([$user->id => $pivot]);
+
+        $userJobs = $user->jobOrders()->where('store_id', $store->id)->get();
+        $hasWalkInJobs = $userJobs->where('intake_channel', 'walk_in')->isNotEmpty();
+        $hasOnlineJobs = $userJobs->where('intake_channel', 'online')->isNotEmpty();
+        $isSyntheticWalkIn = Str::startsWith($user->email, 'walkin_');
+
+        $user->is_walk_in = $isSyntheticWalkIn || ($hasWalkInJobs && ! $hasOnlineJobs);
+        $user->intake_channel = $user->is_walk_in ? 'walk_in' : 'online';
+        $user->active_jobs = $userJobs->whereNotIn('status', ['completed', 'cancelled', 'rejected'])->count();
+        $user->completed_jobs = $userJobs->where('status', 'completed')->count();
+        $user->total_spend = (float) $userJobs->sum(fn ($j) => (float) $j->total_amount - (float) $j->balance - (float) $j->discount_amount);
 
         $userJobs = $user->jobOrders()->where('store_id', $store->id)->get();
         $hasWalkInJobs = $userJobs->where('intake_channel', 'walk_in')->isNotEmpty();
@@ -477,18 +518,12 @@ class CustomerController extends Controller
             return response()->json(['message' => self::MSG_NOT_FOUND], 404);
         }
 
-        // A customer with orders stays in the Client Book (the list is built from the shop's orders too), so say so
-        // instead of pretending to remove them. Only someone with no orders can be taken off the book.
-        $orders = $store->jobOrders()->where('customer_id', $customer->id)->count();
-        if ($orders > 0) {
-            return response()->json([
-                'success' => false,
-                'message' => "This customer has {$orders} order".($orders === 1 ? '' : 's').' on record, so they stay in your Client Book. Only customers with no orders can be removed.',
-            ], 422);
-        }
-
-        // Detach, not delete: the same person may be a customer of other shops.
-        $store->customers()->detach($customer->id);
+        // Hide, don't delete: the user may belong to other shops, and their
+        // appointments/orders here stay as they were. Detaching alone wasn't
+        // enough — index() also lists anyone with an appointment or order, so a
+        // removed customer with history came straight back. removed_at hides
+        // them until they book or order again (see withoutRemoved()).
+        $store->customers()->syncWithoutDetaching([$customer->id => ['removed_at' => now()]]);
 
         return response()->json([
             'success' => true,
@@ -544,5 +579,32 @@ class CustomerController extends Controller
         $position = $ids->search($customerId);
 
         return $position === false ? null : $position + 1;
+    }
+
+    /**
+     * Drops customers the shop removed (store_customers.removed_at), unless
+     * they came back afterwards: an appointment or order made after the
+     * removal lists them again. Their history itself is never touched.
+     */
+    private function withoutRemoved(Store $store, \Illuminate\Support\Collection $ids): \Illuminate\Support\Collection
+    {
+        $removed = $store->customers()->wherePivotNotNull('removed_at')->pluck('store_customers.removed_at', 'users.id');
+        if ($removed->isEmpty()) {
+            return $ids;
+        }
+
+        $latest = fn ($query) => $query->whereIn('customer_id', $removed->keys())
+            ->selectRaw('customer_id, MAX(created_at) as last_at')->groupBy('customer_id')->pluck('last_at', 'customer_id');
+        $lastAppt = $latest($store->appointments()->getQuery());
+        $lastJob = $latest($store->jobOrders()->getQuery());
+
+        return $ids->reject(function ($id) use ($removed, $lastAppt, $lastJob) {
+            if (! isset($removed[$id])) {
+                return false;
+            }
+            $cameBack = max((string) ($lastAppt[$id] ?? ''), (string) ($lastJob[$id] ?? ''));
+
+            return $cameBack === '' || $cameBack <= (string) $removed[$id];
+        })->values();
     }
 }

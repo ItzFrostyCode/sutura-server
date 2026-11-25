@@ -5,8 +5,8 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Store\CreateStoreRequest;
 use App\Http\Requests\Store\UpdateStoreRequest;
-use App\Models\Service;
 use App\Models\Store;
+use App\Models\Service;
 use App\Models\StoreBranch;
 use App\Models\StoreReview;
 use App\Models\StoreSubscription;
@@ -109,12 +109,38 @@ class StoreController extends Controller
      * HAVING / an ORDER BY expression refer to a SELECT alias. The cosine is clamped to [-1, 1] because
      * Postgres raises an error for ACOS() of a value that rounding pushes just past 1.
      */
-    private static function distanceSql(string $shopIdColumn): string
+    private static function distanceSql(string $shopIdColumn, bool $inDistrict = false): string
     {
+        // $inDistrict: only the shop's branches in the filtered district count (one extra binding),
+        // so "Talomo" measures to the Talomo branch, not to a nearer branch elsewhere.
         return '(SELECT MIN(6371 * ACOS(LEAST(1.0, GREATEST(-1.0, '
             .'COS(RADIANS(?)) * COS(RADIANS(store_branches.latitude)) * COS(RADIANS(store_branches.longitude) - RADIANS(?)) '
             .'+ SIN(RADIANS(?)) * SIN(RADIANS(store_branches.latitude)))))) '
-            .'FROM store_branches WHERE store_branches.store_id = '.$shopIdColumn." AND store_branches.status = 'active' AND store_branches.verification_status = 'verified')";
+            .'FROM store_branches WHERE store_branches.store_id = '.$shopIdColumn." AND store_branches.status = 'active' AND store_branches.verification_status = 'verified'"
+            .($inDistrict ? ' AND store_branches.district = ?' : '').')';
+    }
+
+    /**
+     * The uniform types customers can narrow "Uniform" by: each type with how many listed shops
+     * have an active service of it. Types no shop offers yet are left out.
+     */
+    public function publicUniformTypes(): JsonResponse
+    {
+        $counts = \App\Models\Service::query()
+            ->where('is_active', true)
+            ->where('service_category', 'uniform_production')
+            ->whereIn('service_leaf_type', CanonicalTaxonomy::UNIFORM_TYPES)
+            ->whereHas('store', fn ($q) => $q->where('is_hidden', false)->where('status', 'approved'))
+            ->selectRaw('service_leaf_type, COUNT(DISTINCT store_id) as shops')
+            ->groupBy('service_leaf_type')
+            ->pluck('shops', 'service_leaf_type');
+
+        $data = collect(CanonicalTaxonomy::UNIFORM_TYPES)
+            ->filter(fn ($type) => ($counts[$type] ?? 0) > 0)
+            ->map(fn ($type) => ['value' => $type, 'label' => CanonicalTaxonomy::UNIFORM_TYPE_LABELS[$type] ?? $type, 'shops' => (int) $counts[$type]])
+            ->values();
+
+        return response()->json(['success' => true, 'data' => $data]);
     }
 
     public function publicIndex(Request $request): JsonResponse
@@ -188,11 +214,21 @@ class StoreController extends Controller
             });
         } elseif ($request->filled('q')) {
             $search = strtolower((string) $request->string('q'));
-            $query->where(function ($q) use ($search) {
+            // The search with spaces, "&", "." and "-" taken out, so "AA" also
+            // finds "A & A Tailoring" and "A.A. Tailoring".
+            $compact = str_replace([' ', '&', '.', '-'], '', $search);
+            $squash = "REPLACE(REPLACE(REPLACE(REPLACE(LOWER(%s), ' ', ''), '&', ''), '.', ''), '-', '')";
+            $query->where(function ($q) use ($search, $compact, $squash) {
                 $q->whereRaw(self::SQL_LOWER_NAME_LIKE, ['%'.$search.'%'])
+                    ->when($compact !== '', fn ($qq) => $qq->orWhereRaw(sprintf($squash, 'name').' LIKE ?', ['%'.$compact.'%']))
                     ->orWhereRaw('LOWER(specializations) LIKE ?', ['%'.$search.'%'])
                     // The search box looks at the shop, its services and its designs only — never the address or
                     // barangay ("Barang" was matching "Barangay 39-D"). Places are narrowed with the District filter.
+                    // The shop's own services ("+ Add Service") and a branch's own name ("AA Tailoring II").
+                    ->orWhereRaw('LOWER(custom_services) LIKE ?', ['%'.$search.'%'])
+                    ->orWhereHas('branches', fn ($bq) => $bq->where(fn ($b) => $b
+                        ->whereRaw('LOWER(name) LIKE ?', ['%'.$search.'%'])
+                        ->when($compact !== '', fn ($bb) => $bb->orWhereRaw(sprintf($squash, 'name').' LIKE ?', ['%'.$compact.'%']))))
                     ->orWhereHas('services', function ($sq) use ($search) {
                         $sq->whereRaw(self::SQL_LOWER_CATEGORY_LIKE, ['%'.$search.'%'])
                             ->orWhereRaw(self::SQL_LOWER_NAME_LIKE, ['%'.$search.'%']);
@@ -218,6 +254,11 @@ class StoreController extends Controller
             ->whereDoesntHave('services', fn ($sq) => $sq->where('is_active', true))
             ->whereDoesntHave('catalogItems', fn ($cq) => $cq->listed());
 
+        // Landing "Featured & Recommended": only shops on an active Premium plan.
+        if ($request->boolean('premium_only')) {
+            $query->premiumActive();
+        }
+
         // Shops that work on a garment category: a listed design of one of its garments, or an active service
         // that ticked one (2-level taxonomy, 2026-10-14).
         if ($request->filled('garment_category')) {
@@ -234,6 +275,13 @@ class StoreController extends Controller
                         });
                     });
             });
+        }
+
+        // Under "Uniform": only shops with an active service of this uniform type (PNP, BFP, school…).
+        if ($request->filled('uniform_type') && in_array($request->input('uniform_type'), CanonicalTaxonomy::UNIFORM_TYPES, true)) {
+            $query->whereHas('services', fn ($sq) => $sq->where('is_active', true)
+                ->where('service_category', 'uniform_production')
+                ->where('service_leaf_type', $request->input('uniform_type')));
         }
 
         $spec = $request->input('specialization') ?: $request->input('category');
@@ -264,6 +312,8 @@ class StoreController extends Controller
         if ($place = StoreBranch::placeFilter($request)) {
             $query->whereHas('branches', $place);
         }
+        // Province / city / barangay (PSGC codes).
+        \App\Support\Psgc::applyLocationFilter($query, $request, 'branches');
     }
 
     private function applyOpenNowFilter(Builder $query, Request $request): void

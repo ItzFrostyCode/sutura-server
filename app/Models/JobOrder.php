@@ -27,8 +27,9 @@ class JobOrder extends Model
      * - 'mass_cutting' is the Bulk Order Override: a job with a
      *   Team Roster / Size Sheet (custom_order_data.team_roster) skips
      *   'pattern_making' and goes straight here instead.
-     * - 'ready_for_fitting' auto-creates a Fitting appointment for the
-     *   customer (see JobOrderController@update).
+     * - 'ready_for_fitting' notifies the customer to visit the shop within
+     *   FITTING_VISIT_DAYS (no appointment is created) and counts a fitting
+     *   round on the order (see JobOrderController@update).
      * - 'final_adjustments' is the revert target if a fitting reveals issues
      *   — from there the job either goes back to 'sewing' for rework or
      *   forward to 'qc_ironing' once resolved.
@@ -37,12 +38,11 @@ class JobOrder extends Model
         'pending', 'design', 'pattern_making', 'mass_cutting', 'cutting', 'sewing',
         'ready_for_fitting', 'final_adjustments', 'qc_ironing', 'ready_for_pickup',
         'completed', 'cancelled', 'rejected', 'on_hold',
+        // The short pipeline (Production → Quality Check → Adjustments) some orders were moved through.
+        'production', 'quality_check', 'adjustments',
         // Repair Override short pipeline (isRepairOnly() below) — 'pending',
         // 'ready_for_pickup', 'completed', 'cancelled', 'rejected', 'on_hold'
-        // are shared with the custom-tailoring pipeline above; these three are
-        // repair-specific. Values only — the actual status-transition logic a
-        // repair job moves through is Staff/Owner operational work, not built
-        // here (docs/REPAIR-WORKFLOW.md §5, cross-role dependency).
+        // are shared with the custom-tailoring pipeline above; these three are repair-specific.
         'queued', 'in_repair', 'qc_check',
         // Ordering flow (Flow 2): an order that has an approved final quotation and a
         // verified deposit is 'confirmed'; it waits in 'awaiting_materials' while any
@@ -88,6 +88,7 @@ class JobOrder extends Model
      * Pickup" and sit there having never actually passed the DP gate.
      */
     public const STAGES_REQUIRING_DOWNPAYMENT = [
+        'production', 'quality_check', 'adjustments',
         'pattern_making', 'mass_cutting', 'cutting', 'sewing',
         'ready_for_fitting', 'final_adjustments', 'qc_ironing', 'ready_for_pickup', 'balance_handover',
         // Repair Override pipeline — same "no material committed until a
@@ -135,7 +136,7 @@ class JobOrder extends Model
 
     protected $fillable = [
         'order_number', 'tracking_code', 'intake_channel', 'fulfillment_type', 'store_id', 'store_branch_id', 'appointment_id', 'customer_id', 'service_id',
-        'catalog_item_id', 'assigned_staff_id', 'measurement_id', 'measurement_source', 'quantity', 'total_amount',
+        'catalog_item_id', 'assigned_staff_id', 'assigned_to', 'measurement_id', 'measurement_source', 'quantity', 'total_amount',
         'balance', 'payment_status', 'status', 'due_date', 'notes',
         'custom_order_data',
         'measurement_requirement', 'fitting_requirement', 'payment_policy', 'payment_policy_percent',
@@ -145,10 +146,41 @@ class JobOrder extends Model
         'parent_order_id', 'follow_up_of_id', 'batch_no', 'paid_by_name', 'group_kind',
         'discount_amount', 'rejection_reason', 'cancellation_reason', 'hold_reason', 'status_before_hold',
         'estimated_ready_at', 'customer_material_status',
+        'fitting_ready_at', 'fitting_rounds',
         // Ordering flow -- server-derived only (no request rule accepts them); the *_at / *_by
         // stamps are written with forceFill() by OrderReadiness / OrderFlowController.
         'uses_confirmation_flow', 'quotation_status', 'quotation', 'shop_accepted_at',
     ];
+
+    /** Default days to come in for a fitting, when the shop hasn't set its own. */
+    public const FITTING_VISIT_DAYS = 7;
+
+    /** Days the customer has to come in once Ready for Fitting (shop setting, Booking Flow Setup). */
+    public function fittingVisitDays(): int
+    {
+        return max(1, (int) ($this->store?->fitting_visit_days ?: self::FITTING_VISIT_DAYS));
+    }
+
+    /** The visit-by date shown to the customer ("within 7 days, by Nov 14"). */
+    public function fittingVisitBy(): ?\Illuminate\Support\Carbon
+    {
+        return $this->fitting_ready_at?->copy()->addDays($this->fittingVisitDays());
+    }
+
+    /** Used when the shop hasn't written its own Ready-for-Fitting message. */
+    public const DEFAULT_FITTING_MESSAGE = 'Your garment is ready for fitting. Please visit our tailoring shop within {days} days (by {date}).';
+
+    /** The shop's Ready-for-Fitting message with {days} and {date} filled in. */
+    public function fittingMessage(): string
+    {
+        $template = trim((string) $this->store?->fitting_message) ?: self::DEFAULT_FITTING_MESSAGE;
+        $by = $this->fittingVisitBy() ?? now()->addDays($this->fittingVisitDays());
+
+        return strtr($template, [
+            '{days}' => (string) $this->fittingVisitDays(),
+            '{date}' => $by->format('M j, Y'),
+        ]);
+    }
 
     protected $casts = [
         'quantity' => 'integer',
@@ -162,12 +194,15 @@ class JobOrder extends Model
         // docs/REPAIR-WORKFLOW.md §6. A real 'datetime' cast here on purpose,
         // unlike due_date above.
         'estimated_ready_at' => 'datetime',
+        'fitting_ready_at' => 'datetime',
+        'fitting_rounds' => 'integer',
         'custom_order_data' => 'array',
         'reference_images' => 'array',
         'is_rush' => 'boolean',
         'rush_fee' => 'decimal:2',
         'discount_amount' => 'decimal:2',
         'first_adjustment_at' => 'datetime',
+        'completed_at' => 'datetime',
         'adjustment_count' => 'integer',
         'progress_photos' => 'array',
         'uses_confirmation_flow' => 'boolean',
@@ -310,6 +345,11 @@ class JobOrder extends Model
         return $this->belongsTo(User::class, 'assigned_staff_id');
     }
 
+    public function assignedTo(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'assigned_to');
+    }
+
     public function measurement(): BelongsTo
     {
         return $this->belongsTo(Measurement::class);
@@ -439,6 +479,19 @@ class JobOrder extends Model
         }
 
         return $this->requiredDepositFraction() > 0;
+    }
+
+    /**
+     * What the deposit rule is measured against: the total, minus discounts, minus a
+     * rush fee the shop added when approving an online order. That fee goes on the
+     * remaining balance (custom_order_data.rush_fee_on_balance), so a deposit the
+     * customer already met when ordering stays met.
+     */
+    public function depositBase(): float
+    {
+        $rushOnBalance = (float) (($this->custom_order_data ?? [])['rush_fee_on_balance'] ?? 0);
+
+        return max(0, (float) $this->total_amount - (float) $this->discount_amount - $rushOnBalance);
     }
 
     /** Share of the amount due that must be paid before production (snapshotted policy). */
@@ -609,6 +662,14 @@ class JobOrder extends Model
 
     protected static function booted(): void
     {
+        static::saving(function (JobOrder $job) {
+            if ($job->assigned_staff_id && ! $job->assigned_to) {
+                $job->assigned_to = $job->assigned_staff_id;
+            } elseif ($job->assigned_to && ! $job->assigned_staff_id) {
+                $job->assigned_staff_id = $job->assigned_to;
+            }
+        });
+
         // Snapshot the requirements at creation (design -> linked service -> store;
         // store). Every creation path goes through here.
         static::creating(function (JobOrder $job) {

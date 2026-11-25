@@ -270,6 +270,7 @@ Route::prefix('v1')->group(function () {
         Route::put('/profile/password', [ProfileController::class, 'updatePassword'])->middleware('throttle:sensitive-writes');
         Route::put('/profile/availability', [ProfileController::class, 'toggleAvailability']);
         Route::post('/profile/upload', [ProfileController::class, 'uploadImage'])->middleware('throttle:uploads');
+        Route::get('/customers/{customer}/measurements', [CustomerController::class, 'customerMeasurements']);
 
         // Store Owner & Staff Routes
         Route::prefix('stores/{store}')->group(function () {
@@ -449,6 +450,8 @@ Route::prefix('v1')->group(function () {
                 Route::post('/jobs/{jobOrder}/split', [\App\Http\Controllers\Api\V1\OrderBatchController::class, 'split'])->middleware('throttle:sensitive-writes');
                 Route::post('/jobs/{jobOrder}/payments/{payment}/reject', [JobOrderController::class, 'rejectPayment'])->middleware('branch.permission:payment_verification');
                 Route::post('/jobs/{jobOrder}/payments/{payment}/verify', [JobOrderController::class, 'verifyPayment'])->middleware('branch.permission:payment_verification');
+                // Collect Payments → Digital Receipts: non-cash job-order payments to check.
+                Route::get('/job-payments', [JobOrderController::class, 'jobPayments']);
                 Route::post('/jobs/{jobOrder}/reject', [JobOrderController::class, 'rejectOrder']);
                 // The only way to cancel: reason + how the customer agreed. The generic status update refuses 'cancelled'.
                 Route::post('/jobs/{jobOrder}/cancel', [\App\Http\Controllers\Api\V1\OrderCancelController::class, 'cancel']);
@@ -557,6 +560,9 @@ Route::prefix('v1')->group(function () {
                 Route::post('/services', [ServiceController::class, 'store']);
                 Route::put('/services/{service}', [ServiceController::class, 'update']);
                 Route::delete('/services/{service}', [ServiceController::class, 'destroy']);
+                // Services → Discount: % off every tier between two dates (or remove it).
+                Route::put('/services/{service}/discount', [ServiceController::class, 'setDiscount']);
+                Route::delete('/services/{service}/discount', [ServiceController::class, 'removeDiscount']);
                 Route::post('/services/{service}/restore', [ServiceController::class, 'restore'])->whereNumber('service');
                 Route::post('/catalog', [CatalogController::class, 'store']);
                 Route::put('/catalog/{catalog}', [CatalogController::class, 'update']);
@@ -606,8 +612,11 @@ Route::prefix('v1')->group(function () {
             // Subscription Plan Billing
             Route::get('/subscriptions/plans', [SubscriptionController::class, 'index']);
             Route::post('/stores/{store}/subscription', [SubscriptionController::class, 'subscribe']);
-            Route::post('/stores/{store}/subscription/cancel', [SubscriptionController::class, 'cancel']);
-            Route::post('/stores/{store}/subscription/resubscribe', [SubscriptionController::class, 'resubscribe']);
+            // Cancel the running plan (it runs to its end date, then the shop is read-only), or undo that.
+            Route::post('/stores/{store}/subscription/cancel', [SubscriptionController::class, 'cancel'])->middleware('throttle:sensitive-writes');
+            Route::delete('/stores/{store}/subscription/cancel', [SubscriptionController::class, 'resume'])->middleware('throttle:sensitive-writes');
+            // Older client path for the same undo.
+            Route::post('/stores/{store}/subscription/resubscribe', [SubscriptionController::class, 'resume'])->middleware('throttle:sensitive-writes');
             // Paid plan changes: GCash receipt → admin approval (see SubscriptionUpgradeRequestController).
             Route::get('/stores/{store}/subscription/upgrade-requests', [SubscriptionUpgradeRequestController::class, 'index']);
             Route::post('/stores/{store}/subscription/upgrade-requests', [SubscriptionUpgradeRequestController::class, 'store'])->middleware('throttle:uploads');
@@ -682,6 +691,7 @@ Route::prefix('v1')->group(function () {
             Route::get('/audit-logs', [AdminAuditLogController::class, 'index']);
 
             Route::get('/stores', [AdminStoreController::class, 'index']);
+            Route::get('/stores/map', [AdminStoreController::class, 'map']);
             Route::put('/stores/{store}/approve', [AdminStoreController::class, 'approve']);
             Route::put('/stores/{store}/reject', [AdminStoreController::class, 'reject']);
 
@@ -708,6 +718,7 @@ Route::prefix('v1')->group(function () {
     // Public Catalog & Store Profile
     // Store Discovery — search/filter/map feed (Objectives 3 & 4)
     Route::get('/public/stores', [StoreController::class, 'publicIndex']);
+    Route::get('/public/uniform-types', [StoreController::class, 'publicUniformTypes']);
     // Minimal public profile (name/avatar only) — used when a customer taps
     // another reviewer's name/avatar on a catalog item's Ratings & Reviews
     // page. Own-account viewing bypasses this entirely on the frontend and

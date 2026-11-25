@@ -25,8 +25,27 @@ class CanonicalTaxonomy
      * SERVICE_GROUPS, which classifies individual services and packages.
      */
     public const STORE_SERVICE_TAGS = [
-        'custom_tailoring', 'alterations_repairs',
-        'formal', 'casual', 'office', 'school', 'maritime', 'medical', 'sports', 'embroidery',
+        'custom_tailoring', 'alterations_repairs', 'formal', 'casual', 'uniform', 'sports', 'embroidery',
+    ];
+
+    /**
+     * Uniform types (2026-11-14): Office / School / Medical / Maritime were merged into one
+     * "Uniform" service; the kind of uniform is now the service's type (service_leaf_type),
+     * which customers filter by under Uniform.
+     */
+    /** Labels for the uniform types above (the Uniform filter and its counts). */
+    public const UNIFORM_TYPE_LABELS = [
+        'school_uniforms' => 'School Uniforms', 'office_uniforms' => 'Office / Corporate Uniforms',
+        'medical_uniforms' => 'Medical Uniforms', 'maritime_uniforms' => 'Maritime Uniforms',
+        'police_uniforms' => 'PNP / Police Uniforms', 'military_uniforms' => 'AFP / Military Uniforms',
+        'fire_uniforms' => 'BFP / Fire Uniforms', 'security_uniforms' => 'Security Guard Uniforms',
+        'hospitality_uniforms' => 'Hospitality Uniforms', 'other_uniforms' => 'Other Uniforms',
+    ];
+
+    public const UNIFORM_TYPES = [
+        'school_uniforms', 'office_uniforms', 'medical_uniforms', 'maritime_uniforms',
+        'police_uniforms', 'military_uniforms', 'fire_uniforms', 'security_uniforms',
+        'hospitality_uniforms', 'other_uniforms',
     ];
 
     /**
@@ -34,6 +53,7 @@ class CanonicalTaxonomy
      * Accepted on save so those shops can still update their profile.
      */
     public const LEGACY_STORE_SERVICE_TAGS = [
+        'office', 'school', 'maritime', 'medical',
         'uniform_production', 'printing_sublimation', 'custom_costume_creation', 'others',
         // Departments, offered until 2026-10-14; still accepted so those shops can save their profile.
         'men', 'women', 'children',

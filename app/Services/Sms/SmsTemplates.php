@@ -20,6 +20,8 @@ class SmsTemplates
         'appointment_rescheduled' => 'Appointment moved',
         'appointment_cancelled' => 'Appointment cancelled',
         'appointment_reminder' => 'Appointment reminder',
+        'order_approved' => 'Order approved',
+        'order_rejected' => 'Order declined',
         'order_ready_fitting' => 'Ready for fitting',
         'order_ready_pickup' => 'Ready for pickup',
         'order_quotation_ready' => 'Price (quotation) is ready',
@@ -29,7 +31,7 @@ class SmsTemplates
      * Texts cost money and customers already get an email and an in-app notice for everything, so by default only
      * the moments where a missed message costs the shop a visit or a no-show are texted. A shop can switch any on or off.
      */
-    public const DEFAULT_ENABLED = ['appointment_confirmed', 'appointment_rescheduled', 'appointment_cancelled', 'appointment_reminder', 'order_ready_fitting', 'order_ready_pickup'];
+    public const DEFAULT_ENABLED = ['appointment_confirmed', 'appointment_rescheduled', 'appointment_cancelled', 'appointment_reminder', 'order_approved', 'order_rejected', 'order_ready_fitting', 'order_ready_pickup'];
 
     /** @return array<int,string> */
     public static function enabledFor(?array $stored): array
@@ -38,6 +40,17 @@ class SmsTemplates
     }
 
     private const KINDS = ['consultation' => 'consultation', 'measurement' => 'measurement', 'fitting' => 'fitting', 'alteration' => 'alteration', 'pickup' => 'pick-up'];
+
+    /**
+     * Texts are short and link-free (links get filtered by networks): the full details are in the
+     * email. A walk-in with no real inbox is pointed to the shop instead.
+     */
+    private static function tail(?\App\Models\User $customer): string
+    {
+        return $customer && $customer->hasMailableEmail()
+            ? 'Check your email for the full details.'
+            : 'Visit or contact the shop for details.';
+    }
 
     private static function when(Appointment $a): string
     {
@@ -56,14 +69,15 @@ class SmsTemplates
         $kind = self::kind($a);
         $when = self::when($a);
         $key = 'appointment:'.$a->id;
+        $tail = self::tail($a->customer);
 
         return match ($status) {
-            'confirmed' => ['event' => 'appointment_confirmed', 'body' => "{$shop}: your {$kind} on {$when} is APPROVED. See you!", 'dedupe' => "{$key}:confirmed:{$when}"],
+            'confirmed' => ['event' => 'appointment_confirmed', 'body' => "{$shop}: Good news! Your {$kind} on {$when} is approved. {$tail}", 'dedupe' => "{$key}:confirmed:{$when}"],
             // The shop booked it for the customer (a visit for later, a follow-up): same switch as an approval.
-            'booked' => ['event' => 'appointment_confirmed', 'body' => "{$shop}: we booked your {$kind} on {$when}. See you!", 'dedupe' => "{$key}:booked:{$when}"],
-            'rejected' => ['event' => 'appointment_rejected', 'body' => "{$shop}: sorry, we can't take your {$kind} on {$when}. Please pick another time in SUTURA.", 'dedupe' => "{$key}:rejected"],
-            'rescheduled' => ['event' => 'appointment_rescheduled', 'body' => "{$shop}: your {$kind} is moved to {$when}. Open SUTURA to confirm or pick another time.", 'dedupe' => "{$key}:rescheduled:{$when}"],
-            'cancelled' => ['event' => 'appointment_cancelled', 'body' => "{$shop}: your {$kind} on {$when} was cancelled. Book a new time anytime in SUTURA.", 'dedupe' => "{$key}:cancelled"],
+            'booked' => ['event' => 'appointment_confirmed', 'body' => "{$shop}: We booked your {$kind} on {$when}. {$tail}", 'dedupe' => "{$key}:booked:{$when}"],
+            'rejected' => ['event' => 'appointment_rejected', 'body' => "{$shop}: Sorry, we can't take your {$kind} on {$when}. {$tail}", 'dedupe' => "{$key}:rejected"],
+            'rescheduled' => ['event' => 'appointment_rescheduled', 'body' => "{$shop}: Your {$kind} was moved to {$when}. {$tail}", 'dedupe' => "{$key}:rescheduled:{$when}"],
+            'cancelled' => ['event' => 'appointment_cancelled', 'body' => "{$shop}: Your {$kind} on {$when} was cancelled. {$tail}", 'dedupe' => "{$key}:cancelled"],
             default => null,
         };
     }
@@ -75,7 +89,7 @@ class SmsTemplates
 
         return [
             'event' => 'appointment_reminder',
-            'body' => "{$shop} reminder: your ".self::kind($a).' is tomorrow, '.self::when($a).'. Reply not needed.',
+            'body' => "{$shop}: Reminder, your ".self::kind($a).' is tomorrow, '.self::when($a).'. '.self::tail($a->customer),
             'dedupe' => 'appointment:'.$a->id.':reminder:'.Carbon::parse($a->scheduled_at)->toDateString(),
         ];
     }
@@ -112,19 +126,42 @@ class SmsTemplates
     {
         $shop = SmsText::shopName($job->store?->name);
         $no = SmsText::fit($job->order_number, 12);
+        $tail = self::tail($job->customer);
 
+        if ($stage === 'approved' || $stage === 'production') {
+            return [
+                'event' => 'order_approved',
+                'body' => "{$shop}: Good news! Your order {$no} is approved. {$tail}",
+                'dedupe' => 'job:'.$job->id.':approved',
+            ];
+        }
+        if ($stage === 'rejected') {
+            return [
+                'event' => 'order_rejected',
+                'body' => "{$shop}: Sorry, your order {$no} could not be accepted. {$tail}",
+                'dedupe' => 'job:'.$job->id.':rejected',
+            ];
+        }
         if ($stage === 'ready_for_fitting') {
-            return ['event' => 'order_ready_fitting', 'body' => "{$shop}: order {$no} is ready for FITTING. We will confirm your time. Track code: {$job->tracking_code}", 'dedupe' => 'job:'.$job->id.':fitting:'.now()->toDateString()];
+            return [
+                'event' => 'order_ready_fitting',
+                'body' => "{$shop}: Good news! Your order {$no} is ready for fitting. {$tail}",
+                'dedupe' => 'job:'.$job->id.':fitting:'.now()->toDateString(),
+            ];
         }
         if ($stage === 'ready_for_pickup') {
             $pay = self::payLine($job);
             if (\App\Support\OrderReadiness::gated($job)) {
-                $what = \App\Support\OrderReadiness::fittingNeeded($job) ? 'FITTING' : 'PICK-UP';
+                $what = \App\Support\OrderReadiness::fittingNeeded($job) ? 'fitting' : 'pick-up';
 
-                return ['event' => 'order_ready_pickup', 'body' => "{$shop}: order {$no} is ready. Please come for {$what}.{$pay} Track code: {$job->tracking_code}", 'dedupe' => 'job:'.$job->id.':pickup:'.now()->toDateString()];
+                return ['event' => 'order_ready_pickup', 'body' => "{$shop}: Good news! Your order {$no} is ready. Please come for {$what}.{$pay} Track code: {$job->tracking_code}", 'dedupe' => 'job:'.$job->id.':pickup:'.now()->toDateString()];
             }
 
-            return ['event' => 'order_ready_pickup', 'body' => "{$shop}: order {$no} is ready for PICK-UP.{$pay} Track code: {$job->tracking_code}", 'dedupe' => 'job:'.$job->id.':pickup'];
+            return [
+                'event' => 'order_ready_pickup',
+                'body' => "{$shop}: Good news! Your order {$no} is ready for pick-up.{$pay} Track code: {$job->tracking_code}",
+                'dedupe' => 'job:'.$job->id.':pickup',
+            ];
         }
 
         return null;

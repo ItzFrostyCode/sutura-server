@@ -98,6 +98,8 @@ class StoreServiceRequest extends FormRequest
             'price_display' => ['sometimes', Rule::in(Service::PRICE_DISPLAYS)],
             'image_url' => ['nullable', 'string', 'max:2048'],
             'size_chart_image_url' => ['nullable', 'string', 'max:2048'],
+            'size_chart_image_urls' => ['nullable', 'array', 'max:10'],
+            'size_chart_image_urls.*' => ['string', 'max:2048'],
             'size_chart_columns' => ['nullable', 'array'],
             'size_chart_columns.*' => ['string', 'max:100'],
             'size_chart_rows' => ['nullable', 'array'],

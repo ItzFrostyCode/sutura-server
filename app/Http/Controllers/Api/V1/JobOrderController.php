@@ -28,6 +28,7 @@ use App\Models\User;
 use App\Notifications\AppointmentStatusNotification;
 use App\Notifications\CustomerPaymentRejectedNotification;
 use App\Notifications\CustomMessageNotification;
+use App\Notifications\JobOrderAssignedNotification;
 use App\Notifications\JobStatusUpdatedNotification;
 use App\Notifications\NewJobOrderNotification;
 use App\Notifications\OrderReadyNotification;
@@ -37,11 +38,18 @@ use App\Notifications\PaymentRejectedNotification;
 use App\Notifications\StoreActivityNotification;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
 class JobOrderController extends Controller
 {
+    /** Marks the deposit saved by store(); its amount is already off the balance. */
+    public const CREATION_DEPOSIT_NOTE = 'Initial downpayment recorded during order creation.';
+
+    /** Size-breakdown line for online bulk-order people sized by body measurements or at the shop. */
+    public const CUSTOM_FIT_SIZE = 'Custom fit';
+
     /**
      * Branch managers/staff pinned to a branch may only act on job orders
      * that belong to that same branch (store_owner is unrestricted). Jobs or
@@ -148,7 +156,8 @@ class JobOrderController extends Controller
         return strtoupper(str_pad($letters, 4, 'X'));
     }
 
-    private function generateTrackingCode(?Store $store = null, ?string $orderNumber = null): string
+    // Public so OrderClaimController can give a warranty-repair order its own code.
+    public static function generateTrackingCode(?Store $store = null, ?string $orderNumber = null): string
     {
         return \App\Support\TrackingCode::make($store);
     }
@@ -888,7 +897,8 @@ class JobOrderController extends Controller
         $query = $store->jobOrders()->with([
             'customer:id,name,suki_tag',
             'service',
-            'assignedStaff:id,name',
+            'assignedStaff:id,name,email',
+            'assignedTo:id,name,email',
             'branch:id,name',
             'catalogItem:id,name,garment_type,price,fabric_image_url',
             'catalogItem.images',
@@ -897,12 +907,14 @@ class JobOrderController extends Controller
             'assignees.user:id,name',
         ]);
 
+        $user = $request->user();
+
         $branchId = null;
-        if (! $request->user()->hasRole('store_owner') && $request->user()->staffProfile?->store_branch_id) {
+        if (! $user->hasRole('store_owner') && $user->staffProfile?->store_branch_id) {
             // Staff/branch managers pinned to a branch only ever see that branch's
             // jobs — matches the per-action branch check enforced elsewhere below,
             // so nothing shows up in the list that they'd then be blocked from opening.
-            $branchId = $request->user()->staffProfile->store_branch_id;
+            $branchId = $user->staffProfile->store_branch_id;
         } elseif ($request->filled('branch_id')) {
             $branchId = $request->branch_id;
         }
@@ -969,7 +981,12 @@ class JobOrderController extends Controller
         // response only ever contains genuinely-relevant rows, which stay
         // naturally small for any store actually chasing its payments.
         if ($request->boolean('unpaid_only')) {
-            $query->where('payment_status', '!=', 'paid')->where('status', '!=', 'cancelled');
+            // A cancelled or declined (rejected) order isn't money owed.
+            $query->where('payment_status', '!=', 'paid')->whereNotIn('status', ['cancelled', 'rejected']);
+        }
+        // Job Balances → "Paid": orders already settled in full (shown newest first, a capped list).
+        if ($request->boolean('paid_only')) {
+            $query->where('payment_status', 'paid')->whereNotIn('status', ['cancelled', 'rejected']);
         }
 
         // The Jobs list page's own tab badges ("All Orders 12", "Walk-in 8",
@@ -1168,16 +1185,20 @@ class JobOrderController extends Controller
         // A request the shop writes itself is already accepted; only online requests wait for that yes.
         $validated['shop_accepted_at'] = now();
 
-        // assigned_staff_id is no longer accepted from the client at creation
-        // time — no more upfront "who's doing this" pre-assignment. It's
-        // purely server-derived now, auto-set the moment anyone actually
-        // moves the job into a production stage (see the auto-attribution
-        // block in update()), same job_order_staff table the Staff
-        // Productivity report already reads. Explicitly null, not unset —
-        // same "column exists but missing from the create response until
-        // re-fetched" bug class as quantity above: create()'s in-memory
-        // model never reports an attribute it was never given at all.
+        // assigned_staff_id is not taken from the client at creation: it is set by the server the moment someone
+        // moves the job into a production stage (auto-attribution in applyUpdate()). People are assigned to an order
+        // through job_order_assignees. Explicitly null, not unset, so the create response carries the field.
         $validated['assigned_staff_id'] = null;
+        unset($validated['assigned_to']);
+
+        // An order made from an appointment belongs to that appointment's
+        // branch, whichever branch the dashboard happens to be showing.
+        if ($request->filled('appointment_id')) {
+            $apptBranch = Appointment::where('store_id', $store->id)->whereKey($request->appointment_id)->value('store_branch_id');
+            if ($apptBranch) {
+                $validated['store_branch_id'] = $apptBranch;
+            }
+        }
 
         // Auto-assign branch when not explicitly set, falling back to the
         // creator's own branch (staff/branch manager).
@@ -1347,6 +1368,11 @@ class JobOrderController extends Controller
         // A team order's Custom Fit wearers each get their own profile, linked from their row.
         JobMeasurementSync::syncRoster($store, $jobOrder);
 
+        // The customer is listed in the shop's Client Book.
+        if ($jobOrder->customer_id) {
+            $store->customers()->syncWithoutDetaching([$jobOrder->customer_id]);
+        }
+
         // Link back to the appointment now that the job exists
         if ($appointment) {
             // 'outcome' has its own dedicated dropdown on the "Complete
@@ -1366,18 +1392,23 @@ class JobOrderController extends Controller
             ]));
         }
 
-        // Record initial payment history if downpayment occurred
+        // Record initial payment history if downpayment occurred. The order's
+        // balance already has this amount taken off (balance = total - deposit),
+        // so the payment is saved as verified. Leaving it unverified made the
+        // Verify button subtract it a second time and mark the order fully paid.
         if ($initialPayment > 0) {
             $jobOrder->payments()->create([
                 'amount' => $initialPayment,
                 'payment_method' => $creationMethod,
                 'cash_tendered' => $cashTendered,
                 'change_amount' => $cashTendered !== null ? round($cashTendered - $initialPayment, 2) : null,
+                'source' => 'walk_in',
+                'type' => $balance <= 0 ? 'full' : 'deposit',
                 'recorded_by' => $request->user()->id,
                 // Money already in hand at the counter: the balance was reduced for it, so it counts as verified.
                 'verified_at' => now(),
                 'verified_by' => $request->user()->id,
-                'notes' => 'Initial downpayment recorded during order creation.',
+                'notes' => self::CREATION_DEPOSIT_NOTE,
             ]);
         }
 
@@ -1417,7 +1448,7 @@ class JobOrderController extends Controller
             return $denied;
         }
 
-        $jobOrder->load(['customer', 'service', 'assignedStaff', 'measurement', 'staffStages', 'payments.recordedBy:id,name', 'catalogItem:id,name,fabric_image_url,service_id,price,pricing_mode,extra_charge', 'catalogItem.images', 'branch:id,name']);
+        $jobOrder->load(['customer', 'service', 'assignedStaff', 'assignedTo:id,name,email', 'measurement', 'staffStages', 'payments.recordedBy:id,name', 'catalogItem:id,name,fabric_image_url,service_id,price,pricing_mode,extra_charge', 'catalogItem.images', 'branch:id,name']);
         // The order this one follows up, and the follow-ups made from it (a free fix is flagged for the label).
         $jobOrder->load(['followUpOf:id,order_number', 'followUps:id,order_number,status,follow_up_of_id,custom_order_data']);
         $jobOrder->followUps->each(function (JobOrder $f) {
@@ -1573,7 +1604,9 @@ class JobOrderController extends Controller
             // The deposit was verified when the order was confirmed; a later approved change raises the total, but
             // that must not lock an order that is already in production out of its next stage.
             $depositAlreadyCleared = $flow && $jobOrder->production_started_at !== null;
-            if (! $depositAlreadyCleared && $jobOrder->requiresDownpaymentFor($newStatus) && $amountDue > 0 && $paidSoFar + 0.005 < ($amountDue * $fraction)) {
+            // A rush fee added on approval sits on the balance, not the deposit (depositBase()).
+            $depositBase = $jobOrder->depositBase();
+            if (! $depositAlreadyCleared && $jobOrder->requiresDownpaymentFor($newStatus) && $amountDue > 0 && $paidSoFar + 0.005 < ($depositBase * $fraction)) {
                 $label = $fraction >= 1 ? 'The full payment' : 'A '.(int) round($fraction * 100).'% downpayment';
                 return response()->json([
                     'success' => false,
@@ -1721,6 +1754,7 @@ class JobOrderController extends Controller
         }
 
         $jobOrder->update($validated);
+
 
         // Re-sync the measurement profile when the measurements or the linked
         // profile can have changed — superseding the old version rather than
@@ -2092,6 +2126,14 @@ class JobOrderController extends Controller
 
                 $locked = JobOrder::where('id', $jobOrder->id)->lockForUpdate()->firstOrFail();
 
+                // A deposit taken while creating the order was already subtracted
+                // from the balance at creation; confirming it must not subtract it again.
+                if ($lockedPayment->notes === self::CREATION_DEPOSIT_NOTE) {
+                    $lockedPayment->update(['verified_at' => now(), 'verified_by' => $request->user()->id]);
+
+                    return;
+                }
+
                 $currentBalance = (float) $locked->balance;
                 $amount = (float) $lockedPayment->amount;
                 if ($amount > $currentBalance) {
@@ -2408,6 +2450,46 @@ class JobOrderController extends Controller
      * balance again — that state becoming possible is exactly how a fraud
      * discovered after the garment was already handed over becomes visible.
      */
+    /**
+     * Collect Payments → Digital Receipts: every non-cash payment logged on this
+     * store's job orders (Cashier Desk GCash, online-order deposits, customer
+     * balance payments), newest first. Cash is verified on the spot, so it
+     * never needs a receipt check. Same branch rule as the jobs list.
+     */
+    public function jobPayments(Request $request, Store $store): JsonResponse
+    {
+        $user = $request->user();
+        $branchId = (! $user->hasRole('store_owner') && $user->staffProfile?->store_branch_id)
+            ? $user->staffProfile->store_branch_id
+            : ($request->filled('branch_id') ? (int) $request->branch_id : null);
+
+        $payments = Payment::query()
+            ->where('payment_method', '!=', 'cash')
+            ->whereHas('jobOrder', fn ($q) => $q
+                ->where('store_id', $store->id)
+                ->when($branchId, fn ($qq) => $qq->where('store_branch_id', $branchId)))
+            ->with(['jobOrder:id,order_number,customer_id,store_branch_id', 'jobOrder.customer:id,name,email,contact_email'])
+            ->latest()
+            ->limit(300)
+            ->get()
+            ->map(fn (Payment $p) => [
+                'id' => $p->id,
+                'job_order_id' => $p->job_order_id,
+                'order_number' => $p->jobOrder?->order_number,
+                'customer' => $p->jobOrder?->customer ? ['name' => $p->jobOrder->customer->name, 'email' => $p->jobOrder->customer->notificationEmail()] : null,
+                'amount' => $p->amount,
+                'payment_type' => $p->type, // deposit | partial | full | balance (labels the receipt card)
+                'payment_method' => $p->payment_method,
+                'reference' => $p->reference,
+                'receipt_path' => $p->receipt_path,
+                'created_at' => $p->created_at,
+                // Same words the receipts queue uses for appointments / catalog orders.
+                'payment_status' => $p->rejected_at ? 'rejected' : ($p->verified_at ? 'paid' : 'pending'),
+            ]);
+
+        return response()->json(['success' => true, 'data' => $payments]);
+    }
+
     public function rejectPayment(Request $request, Store $store, JobOrder $jobOrder, Payment $payment): JsonResponse
     {
         if ($jobOrder->store_id !== $store->id || $payment->job_order_id !== $jobOrder->id) {
@@ -2576,7 +2658,7 @@ class JobOrderController extends Controller
         ]);
 
         $customer = $jobOrder->customer;
-        if (! $customer || ! $customer->email || str_starts_with($customer->email, 'walkin_')) {
+        if (! $customer || ! $customer->hasMailableEmail()) {
             return response()->json([
                 'success' => false,
                 'message' => 'This customer has no real email on file to send to.',
@@ -2587,7 +2669,7 @@ class JobOrderController extends Controller
 
         return response()->json([
             'success' => true,
-            'message' => 'Message sent to '.$customer->email.'.',
+            'message' => 'Message sent to '.$customer->notificationEmail().'.',
         ]);
     }
 

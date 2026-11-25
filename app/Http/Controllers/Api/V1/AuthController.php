@@ -56,6 +56,9 @@ class AuthController extends Controller
             $user->update([
                 'name' => $request->name,
                 'email' => $request->email,
+                // Their own sign-up email is now where updates go, not the
+                // (possibly shared) address staff typed for them as a walk-in.
+                'contact_email' => null,
                 'password' => Hash::make($request->password),
                 'password_set_at' => now(),
                 'phone' => $request->phone ?? $user->phone,

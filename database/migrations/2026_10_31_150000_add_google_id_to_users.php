@@ -11,6 +11,11 @@ return new class extends Migration
 {
     public function up(): void
     {
+        // A database that already has this (the same change made under another file name) skips it.
+        if (Schema::hasColumn('users', 'google_id')) {
+            return;
+        }
+
         Schema::table('users', function (Blueprint $table) {
             $table->string('google_id', 64)->nullable()->unique()->after('email');
         });

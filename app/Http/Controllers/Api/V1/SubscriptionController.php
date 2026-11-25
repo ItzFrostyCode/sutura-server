@@ -58,6 +58,8 @@ class SubscriptionController extends Controller
             'success' => true,
             'data' => $subscription,
             'staff_usage' => ['used' => $store ? $store->staff()->count() : 0, 'max' => (int) $maxStaff],
+            // No running plan: the shop is view-only (CheckRole refuses changes) until it pays again.
+            'read_only' => $store ? SubscriptionSwitcher::isReadOnly($store) : false,
         ]);
     }
 
@@ -121,113 +123,65 @@ class SubscriptionController extends Controller
         ]);
     }
 
+    /** Keep in step with CancelSubscriptionModal's CANCEL_TERMS_VERSION. */
+    public const CANCEL_TERMS_VERSION = '2026-11-24';
+
     /**
-     * Cancel an active subscription.
-     * Retains access until ends_at, or ends immediately if no end date.
+     * The owner cancels the running plan. Nothing stops now: the shop keeps
+     * everything until ends_at, then the plan expires as usual
+     * (app:expire-subscriptions) and the shop turns read-only until it pays
+     * again. SUTURA never charges automatically, so "cancel" records the
+     * decision (cancelled_at on the still-running row) and drops a free
+     * downgrade queued for that date. Undo with resume() before the end date.
      */
-    public function cancel(Request $request, $storeId)
+    public function cancel(Request $request, Store $store)
     {
-        $id = $storeId instanceof Store ? $storeId->id : $storeId;
-        $user = $request->user();
-        if (! $user->stores()->where('id', $id)->exists() && ! $user->hasRole('admin')) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
+        $request->validate([
+            'agree_terms' => 'accepted',
+            'terms_version' => 'required|string|in:'.self::CANCEL_TERMS_VERSION,
+        ], [
+            'agree_terms.accepted' => 'Tick the box to confirm you understand what cancelling means.',
+            'terms_version.in' => 'These terms have changed. Reload the page and review them again.',
+        ]);
+
+        $current = SubscriptionSwitcher::current($store);
+        if (! $current) {
+            return response()->json(['success' => false, 'message' => 'Your shop has no running plan to cancel.'], 422);
+        }
+        if ($current->cancelled_at) {
+            return response()->json(['success' => false, 'message' => 'This plan is already cancelled.'], 422);
+        }
+        if ($current->scheduled_payment_id) {
+            return response()->json(['success' => false, 'message' => 'A paid plan change is waiting for this period to end. Contact SUTURA support to cancel it.'], 422);
         }
 
-        $subscription = StoreSubscription::where('store_id', $id)
-            ->whereIn('status', ['active', 'trial'])
-            ->where(fn ($q) => $q->whereNull('ends_at')->orWhere('ends_at', '>', now()))
-            ->latest()
-            ->first();
-
-        if (! $subscription) {
-            return response()->json(['success' => false, 'message' => 'No active subscription found to cancel.'], 422);
-        }
-
-        if ($subscription->cancelled_at !== null) {
-            return response()->json(['success' => false, 'message' => 'Subscription is already cancelled.'], 422);
-        }
-
-        $subscription->update([
+        $current->update([
             'cancelled_at' => now(),
+            'scheduled_plan_id' => null,
+            'scheduled_billing_cycle' => null,
         ]);
-
-        SubscriptionEvent::create([
-            'store_id' => $id,
-            'store_subscription_id' => $subscription->id,
-            'event_type' => 'cancelled',
-            'plan_id' => $subscription->plan_id,
-            'billing_cycle' => $subscription->billing_cycle ?? 'monthly',
-            'triggered_by' => $user->id,
-            'occurred_at' => now(),
-        ]);
-
-        $until = $subscription->ends_at
-            ? $subscription->ends_at->timezone('Asia/Manila')->format('M j, Y')
-            : 'the end of your current period';
+        $until = $current->ends_at?->timezone('Asia/Manila')->format('F j, Y') ?? 'the end of your current period';
 
         return response()->json([
             'success' => true,
-            'message' => "Your subscription has been cancelled. You will retain access until {$until}.",
-            'data' => $subscription->fresh()->load('plan'),
+            'message' => "Subscription cancelled. You keep full access until {$until}.",
+            'data' => $current->fresh(['plan']),
         ]);
     }
 
-    /**
-     * Resubscribe or uncancel a cancelled subscription before it ends.
-     */
-    public function resubscribe(Request $request, $storeId)
+    /** Undo a cancellation while the plan is still running. */
+    public function resume(Request $request, Store $store)
     {
-        $id = $storeId instanceof Store ? $storeId->id : $storeId;
-        $user = $request->user();
-        if (! $user->stores()->where('id', $id)->exists() && ! $user->hasRole('admin')) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
+        $current = SubscriptionSwitcher::current($store);
+        if (! $current?->cancelled_at) {
+            return response()->json(['success' => false, 'message' => 'There is no cancellation to undo.'], 422);
         }
-
-        $store = Store::findOrFail($id);
-
-        // Check if there is an active subscription with cancelled_at set
-        $subscription = StoreSubscription::where('store_id', $id)
-            ->whereIn('status', ['active', 'trial'])
-            ->whereNotNull('cancelled_at')
-            ->where(fn ($q) => $q->whereNull('ends_at')->orWhere('ends_at', '>', now()))
-            ->latest()
-            ->first();
-
-        if ($subscription) {
-            // Simply remove cancellation
-            $subscription->update(['cancelled_at' => null]);
-
-            SubscriptionEvent::create([
-                'store_id' => $id,
-                'store_subscription_id' => $subscription->id,
-                'event_type' => 'resubscribed',
-                'plan_id' => $subscription->plan_id,
-                'billing_cycle' => $subscription->billing_cycle ?? 'monthly',
-                'triggered_by' => $user->id,
-                'occurred_at' => now(),
-            ]);
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Subscription reactivation successful! Auto-renewal is restored.',
-                'data' => $subscription->fresh()->load('plan'),
-            ]);
-        }
-
-        // If completely expired/inactive, re-apply the basic plan or prompt renewal
-        $defaultPlan = SubscriptionPlan::where('slug', 'basic')->first()
-            ?? SubscriptionPlan::where('price_monthly', 0)->first();
-
-        if (! $defaultPlan) {
-            return response()->json(['success' => false, 'message' => 'Please select a plan to subscribe.'], 422);
-        }
-
-        $newSub = SubscriptionSwitcher::apply($store, $defaultPlan, 'monthly', $user->id);
+        $current->update(['cancelled_at' => null]);
 
         return response()->json([
             'success' => true,
-            'message' => "Successfully resubscribed to {$defaultPlan->name}.",
-            'data' => $newSub->load('plan'),
+            'message' => 'Cancellation undone. Your '.$current->plan->name.' plan continues.',
+            'data' => $current->fresh(['plan']),
         ]);
     }
 }

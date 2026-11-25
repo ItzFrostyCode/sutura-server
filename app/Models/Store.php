@@ -22,7 +22,7 @@ class Store extends Model
         'logo_path', 'banner_path', 'gallery_images', 'status', 'rejection_reason', 'approved_at', 'approved_by',
         'booking_policy', 'booking_questions', 'max_appointments_per_day', 'latitude', 'longitude', 'social_links',
         'business_type', 'operating_hours',
-        'fitting_fee', 'fitting_limit', 'fitting_limit_policy', 'repair_requires_downpayment', 'rush_available', 'rush_fee_mode', 'rush_fee_percent', 'rush_fee_per_piece',
+        'fitting_fee', 'fitting_limit', 'fitting_limit_policy', 'fitting_visit_days', 'fitting_message', 'repair_requires_downpayment', 'rush_available', 'rush_fee_mode', 'rush_fee_percent', 'rush_fee_per_piece',
         'sms_mode', 'sms_events', 'default_measurement_requirement', 'default_measurement_unit', 'default_fitting_requirement', 'default_payment_policy', 'default_payment_percent',
         'specializations', 'custom_services', 'declared_branches', 'is_featured', 'is_hidden',
         'gcash_number', 'gcash_account_name', 'bank_name', 'bank_account_number', 'bank_account_name',
@@ -78,6 +78,7 @@ class Store extends Model
         'is_featured' => 'boolean',
         'is_hidden' => 'boolean',
         'fitting_fee' => 'float',
+        'fitting_visit_days' => 'integer',
         'repair_requires_downpayment' => 'boolean',
         'rush_available' => 'boolean',
         'rush_fee_percent' => 'float',
@@ -243,6 +244,20 @@ class Store extends Model
         return $query;
     }
 
+    /**
+     * Stores currently on a paid-up Premium plan: an active or trial Premium
+     * subscription that hasn't run out. ends_at is checked too, because a
+     * lapsed row keeps its status until the ExpireSubscriptions command runs.
+     */
+    public function scopePremiumActive($query)
+    {
+        return $query->whereHas('subscriptions', function ($sq) {
+            $sq->whereIn('status', ['active', 'trial'])
+                ->where(fn ($q) => $q->whereNull('ends_at')->orWhere('ends_at', '>', now()))
+                ->whereHas('plan', fn ($pq) => $pq->where('slug', 'premium'));
+        });
+    }
+
     public function catalogItems(): HasMany
     {
         return $this->hasMany(CatalogItem::class);
@@ -255,7 +270,7 @@ class Store extends Model
         // makes sense in the context of the specific store that wrote it, and
         // suki_tag (which does live on User) already shows the pitfall of a
         // per-customer field that's meant to be store-specific but isn't.
-        return $this->belongsToMany(User::class, 'store_customers')->withPivot('notes', 'listed_at', 'is_trusted', 'trusted_by', 'trusted_at')->withTimestamps();
+        return $this->belongsToMany(User::class, 'store_customers')->withPivot('notes', 'listed_at', 'is_trusted', 'trusted_by', 'trusted_at', 'removed_at')->withTimestamps();
     }
 
     /** Whether the owner or a branch manager marked this customer as trusted at this shop. */

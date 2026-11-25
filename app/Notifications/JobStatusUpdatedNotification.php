@@ -7,6 +7,7 @@ use App\Models\User;
 use Illuminate\Bus\Queueable;
 use App\Notifications\Channels\SmsChannel;
 use App\Services\Sms\SmsTemplates;
+use App\Support\OrderMailBox;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
@@ -43,10 +44,10 @@ class JobStatusUpdatedNotification extends Notification implements ShouldQueue
     public function via(object $notifiable): array
     {
         $channels = ['database'];
-        if ($notifiable->email && ! str_starts_with($notifiable->email, 'walkin_')) {
+        if ($notifiable->hasMailableEmail()) {
             $channels[] = 'mail';
         }
-        if ($this->status === 'ready_for_fitting') {
+        if (in_array($this->status, ['ready_for_fitting', 'approved', 'production', 'rejected'], true) && ! empty($notifiable->phone)) {
             $channels[] = SmsChannel::class;
         }
 
@@ -72,6 +73,10 @@ class JobStatusUpdatedNotification extends Notification implements ShouldQueue
             'in_production' => 'Order In Production',
             'confirmed' => 'Order Confirmed',
             'awaiting_materials' => 'Order Waiting for Materials',
+            'approved' => 'Order Approved',
+            'production' => 'Order In Production',
+            'quality_check' => 'Order In Progress: Quality Check',
+            'adjustments' => 'Order In Progress: Adjustments',
             'design' => 'Order In Progress: Design',
             'pattern_making' => 'Order In Progress: Pattern Making',
             'mass_cutting' => 'Order In Progress: Cutting',
@@ -91,12 +96,22 @@ class JobStatusUpdatedNotification extends Notification implements ShouldQueue
         ];
     }
 
+    /** "Order ORD-0012: " + the shop's Ready-for-Fitting message (Booking Flow Setup). */
+    private function fittingMessage(): string
+    {
+        return 'Order '.$this->jobOrder->order_number.': '.$this->jobOrder->fittingMessage();
+    }
+
     private function messages(): array
     {
         return [
             'in_production' => 'Your order ('.$this->jobOrder->order_number.') is now in production.',
             'confirmed' => 'Your order ('.$this->jobOrder->order_number.') is confirmed. Your approved quotation and deposit are on record, and the shop will start work once everything is ready.',
             'awaiting_materials' => 'Your order ('.$this->jobOrder->order_number.') is confirmed, but the shop is still waiting for some materials. We will start as soon as they arrive.',
+            'approved' => 'Your order ('.$this->jobOrder->order_number.') has been approved and moved to production.',
+            'production' => 'Your order ('.$this->jobOrder->order_number.') is now in production.',
+            'quality_check' => 'Your order ('.$this->jobOrder->order_number.') is receiving its quality check.',
+            'adjustments' => 'Your order ('.$this->jobOrder->order_number.') is undergoing adjustments after your fitting.',
             'design' => 'Your order ('.$this->jobOrder->order_number.') is now in the design stage.',
             'pattern_making' => 'Your order ('.$this->jobOrder->order_number.') is now having its pattern drafted.',
             'mass_cutting' => 'Your order ('.$this->jobOrder->order_number.') has entered the cutting stage.',
@@ -107,6 +122,7 @@ class JobStatusUpdatedNotification extends Notification implements ShouldQueue
             'qc_ironing' => 'Your order ('.$this->jobOrder->order_number.') is receiving its final quality check and ironing.',
             'completed' => 'Your order ('.$this->jobOrder->order_number.') is now complete. Thank you for trusting us with your custom tailoring!',
             'cancelled' => 'Your order ('.$this->jobOrder->order_number.') has been cancelled.',
+            // The shop's reason stays internal (it can mention other customers or suppliers); the customer is pointed to the shop.
             'rejected' => 'Your order ('.$this->jobOrder->order_number.') could not be accepted. Please reach out to the store directly for details.',
             'on_hold' => 'Your order ('.$this->jobOrder->order_number.') is on hold for now. The shop will contact you.',
             'queued' => 'Your repair ('.$this->jobOrder->order_number.') was received and is in line.',
@@ -126,15 +142,26 @@ class JobStatusUpdatedNotification extends Notification implements ShouldQueue
         $message = $this->messages()[$this->key()] ?? 'Your order status has been updated.';
 
         $store = $this->jobOrder->store;
-        $storeUrl = $store?->slug ? url(env('FRONTEND_URL', 'http://localhost:3000').'/store/'.$store->slug) : null;
+        $frontendUrl = rtrim(env('FRONTEND_URL', 'http://localhost:3000'), '/');
+        $trackingUrl = $this->jobOrder->tracking_code
+            ? "{$frontendUrl}/track/{$this->jobOrder->tracking_code}"
+            : "{$frontendUrl}/account/orders/{$this->jobOrder->id}";
 
         $mail = (new MailMessage)
-            ->subject($title.' — '.($store?->name ?? 'SUTURA'))
+            ->subject($title.' — '.$this->jobOrder->order_number.' · '.($store?->name ?? 'SUTURA'))
             ->greeting('Hello '.$notifiable->name.',')
+            ->line(OrderMailBox::make($this->jobOrder->order_number, $this->jobOrder->tracking_code, $store?->name))
             ->line($message);
 
-        if ($storeUrl) {
-            $mail->action('Visit '.$store->name, $storeUrl);
+        if ($this->status === 'rejected') {
+            $storeUrl = $store?->slug ? "{$frontendUrl}/store/{$store->slug}" : null;
+            if ($storeUrl) {
+                $mail->action('Contact '.$store->name, $storeUrl);
+            }
+        } elseif ($this->status === 'ready_for_fitting') {
+            $mail->action('View Order Status', $trackingUrl);
+        } else {
+            $mail->action('Track Production Progress', $trackingUrl);
         }
 
         return $mail->line('Thank you for trusting us with your custom tailoring!');
@@ -149,7 +176,6 @@ class JobStatusUpdatedNotification extends Notification implements ShouldQueue
         $messages = $this->messages();
 
         $store = $this->jobOrder->store;
-
         return [
             'type' => 'job_'.$this->status,
             'title' => $titles[$this->key()] ?? 'Order Update',
@@ -157,6 +183,7 @@ class JobStatusUpdatedNotification extends Notification implements ShouldQueue
             'action_url' => '/account/orders/'.$this->jobOrder->id,
             'job_order_id' => $this->jobOrder->id,
             'order_number' => $this->jobOrder->order_number,
+            'tracking_code' => $this->jobOrder->tracking_code,
             'store' => $store ? [
                 'id' => $store->id, 'name' => $store->name, 'slug' => $store->slug, 'logo_path' => $store->logo_path,
             ] : null,

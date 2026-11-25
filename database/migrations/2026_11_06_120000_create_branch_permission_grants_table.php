@@ -30,7 +30,8 @@ return new class extends Migration
             $table->foreignId('revoked_by')->nullable()->constrained('users')->nullOnDelete();
             $table->timestamp('revoked_at')->nullable();
             $table->timestamps();
-            $table->index(['user_id', 'store_branch_id', 'permission']);
+            // Named: the generated name is longer than MySQL's 64-character limit and failed the migration.
+            $table->index(['user_id', 'store_branch_id', 'permission'], 'bpg_user_branch_permission_index');
         });
 
         $managers = DB::table('staff_profiles')

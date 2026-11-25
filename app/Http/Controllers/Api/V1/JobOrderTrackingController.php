@@ -51,7 +51,7 @@ class JobOrderTrackingController extends Controller
         $customerId = $request->user()->id;
         $statusCounts = [
             'inProduction' => JobOrder::where('customer_id', $customerId)
-                ->whereIn('status', ['pending', 'confirmed', 'awaiting_materials', 'queued', 'design', 'pattern_making', 'mass_cutting_printing', 'cutting', 'sewing', 'in_repair', 'ready_for_fitting', 'final_adjustments', 'qc_ironing', 'qc_check', 'on_hold'])
+                ->whereIn('status', ['pending', 'confirmed', 'awaiting_materials', 'queued', 'design', 'pattern_making', 'mass_cutting', 'cutting', 'sewing', 'production', 'quality_check', 'adjustments', 'in_repair', 'ready_for_fitting', 'final_adjustments', 'qc_ironing', 'qc_check', 'on_hold'])
                 ->count(),
             'readyForPickup' => JobOrder::where('customer_id', $customerId)
                 ->whereIn('status', ['ready_for_pickup', 'balance_handover'])
@@ -174,6 +174,10 @@ class JobOrderTrackingController extends Controller
                 'balance_due_by' => $jobOrder->balance_due_by,
                 'due_date' => $jobOrder->due_date,
                 'estimated_ready_at' => $jobOrder->estimated_ready_at,
+                // Ready for Fitting: the customer should visit the shop by this date.
+                'fitting_visit_by' => $jobOrder->status === 'ready_for_fitting' ? $jobOrder->fittingVisitBy()?->toDateString() : null,
+                'fitting_visit_days' => $jobOrder->fittingVisitDays(),
+                'fitting_message' => $jobOrder->status === 'ready_for_fitting' ? $jobOrder->fittingMessage() : null,
                 'pipeline' => $this->pipelineFor($jobOrder),
                 'quantity' => $jobOrder->orderedQuantity(),
             'garments' => $jobOrder->garmentCount(),
@@ -185,7 +189,7 @@ class JobOrderTrackingController extends Controller
                 'pending_payment_amount' => (float) $jobOrder->payments->sum('amount'),
                 'payment_policy' => $jobOrder->payment_policy,
                 'payment_policy_percent' => $jobOrder->payment_policy_percent,
-                'required_deposit' => round($jobOrder->requiredDepositFraction() * ((float) $jobOrder->total_amount - (float) $jobOrder->discount_amount), 2),
+                'required_deposit' => round($jobOrder->requiredDepositFraction() * $jobOrder->depositBase(), 2),
                 'fitting_requirement' => $jobOrder->fitting_requirement,
                 'measurement_requirement' => $jobOrder->measurement_requirement,
                 'quotation_flow' => $this->quotationFlowFor($jobOrder),
@@ -448,7 +452,7 @@ class JobOrderTrackingController extends Controller
      *  repair     — damaged garment: queued → in_repair → qc_check → ready
      *  alteration — fit adjustment on existing garment: queued → in_repair (shown as
      *               "In Alteration") → qc_check → ready (no designing, no mass cutting)
-     *  bulk       — team/uniform set: design → mass_cutting_printing → cutting → sewing → ready
+     *  bulk       — team/uniform set: design → mass_cutting → cutting → sewing → ready
      *  custom     — bespoke: design → pattern_making → cutting → sewing → fitting → ready
      */
     private function pipelineFor(JobOrder $jobOrder): string

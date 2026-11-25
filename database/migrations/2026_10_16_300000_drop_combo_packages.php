@@ -7,19 +7,14 @@ use Illuminate\Support\Facades\Schema;
 // Combo packages were removed from the product: one order is for one service or design.
 return new class extends Migration
 {
+    /**
+     * Combo packages are no longer offered (one order is one service or design), but their tables and rows are
+     * kept: a database that still holds combos and their ratings keeps them, unused. Dropping them is a separate,
+     * deliberate step if the team ever wants it.
+     */
     public function up(): void
     {
-        foreach (['appointments', 'job_orders'] as $table) {
-            if (Schema::hasColumn($table, 'service_package_id')) {
-                Schema::table($table, function (Blueprint $t) use ($table) {
-                    $t->dropForeign([ 'service_package_id' ]);
-                    $t->dropColumn('service_package_id');
-                });
-            }
-        }
-        Schema::dropIfExists('service_package_reviews');
-        Schema::dropIfExists('service_package_items');
-        Schema::dropIfExists('service_packages');
+        //
     }
 
     public function down(): void

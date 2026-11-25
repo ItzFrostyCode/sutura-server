@@ -51,6 +51,17 @@ class SubscriptionSwitcher
         return (float) ($cycle === 'yearly' ? $plan->price_yearly : $plan->price_monthly) > 0;
     }
 
+    /**
+     * A shop whose plan ran out (expired, cancelled, or a trial that ended unpaid) is read-only until it pays again:
+     * it had a plan, and none is running now. A shop with no plan record at all (older or seeded data, made before
+     * every approval came with a plan) is left as it was.
+     */
+    public static function isReadOnly(Store $store): bool
+    {
+        return self::current($store) === null
+            && StoreSubscription::where('store_id', $store->id)->exists();
+    }
+
     /** The store's running subscription (active or trial, not run out), if any. */
     public static function current(Store $store): ?StoreSubscription
     {
