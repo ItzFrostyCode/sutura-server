@@ -138,7 +138,6 @@ class PublicBookingController extends Controller
             'items.*.unit_price' => ['nullable', 'numeric'],
             'items.*.selected_size' => ['nullable', 'string', 'max:50'],
             'items.*.selected_color' => ['nullable', 'string', 'max:100'],
-            'items.*.add_ons' => ['nullable', 'array'],
             'items.*.notes' => ['nullable', 'string', 'max:1000'],
         ], [
             'items.max' => 'A booking is for one service. Please book another appointment for another service.',
@@ -177,7 +176,6 @@ class PublicBookingController extends Controller
                     'unit_price' => $unitPrice,
                     'selected_size' => $it['selected_size'] ?? null,
                     'selected_color' => $it['selected_color'] ?? null,
-                    'add_ons' => $it['add_ons'] ?? null,
                     'notes' => $it['notes'] ?? null,
                 ];
             }
@@ -214,7 +212,6 @@ class PublicBookingController extends Controller
                 'unit_price' => $service?->base_price,
                 'selected_size' => $validated['selected_size'] ?? null,
                 'selected_color' => $validated['selected_color'] ?? null,
-                'add_ons' => null,
                 'notes' => null,
             ];
         }

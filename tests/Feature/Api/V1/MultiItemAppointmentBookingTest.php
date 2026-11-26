@@ -153,7 +153,6 @@ class MultiItemAppointmentBookingTest extends TestCase
             'item_name' => 'Jersey Design A',
             'quantity' => 30,
             'selected_color' => 'White / Green',
-            'add_ons' => ['Embroidered Patch'],
         ]);
 
         $appointment->items()->create([

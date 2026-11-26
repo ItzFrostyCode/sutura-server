@@ -57,8 +57,11 @@ class Service extends Model
         'store_id', 'name', 'description', 'category', 'categories', 'service_type', 'service_types', 'tags',
         // service_category: one of the 4 services (App\Support\CanonicalTaxonomy::SERVICE_GROUPS), additive to
         // the free-text category/categories above and the operational service_types below (derived from it).
-        // The old department / service_leaf_type / showcase_category columns stay in the table, unused.
+        // The old department column stays in the table, unused.
         'service_category',
+        // Specification → Category (the shop-page "Service Categories" chip) and Service type (e.g. the uniform type),
+        // as in Bongo's service form.
+        'showcase_category', 'service_leaf_type',
         // 2-level taxonomy (2026-10-14): the garments it works on and the tasks it offers.
         'garment_types', 'capabilities',
         'base_price', 'sale_price', 'sale_percent', 'sale_starts_at', 'sale_ends_at',
@@ -74,7 +77,7 @@ class Service extends Model
         'plan_locked_at',
     ];
 
-    protected $hidden = ['department', 'service_leaf_type', 'showcase_category'];
+    protected $hidden = ['department'];
 
     protected $casts = [
         'base_price' => 'decimal:2',
@@ -137,9 +140,6 @@ class Service extends Model
         }
         if (! $this->service_category) {
             $problems['service_category'] = 'Choose which of the four services this is.';
-        }
-        if (trim((string) $this->description) === '') {
-            $problems['description'] = 'Add a short description customers will read.';
         }
         $hasPrice = (float) $this->base_price > 0 || $this->pricing()->where('amount', '>', 0)->exists();
         if (in_array($this->price_display, [self::PRICE_FIXED, self::PRICE_STARTING], true) && ! $hasPrice) {

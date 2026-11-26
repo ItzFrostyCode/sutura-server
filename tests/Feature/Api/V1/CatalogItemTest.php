@@ -22,6 +22,12 @@ class CatalogItemTest extends TestCase
             'owner_id' => $user->id, 'name' => 'Test Store', 'slug' => 'test-store',
             'address' => '1 St', 'city' => 'Davao', 'province' => 'Davao del Sur', 'status' => 'approved',
         ]);
+        // Catalog designs are a Pro feature (PlanGate): give the store an active Pro plan.
+        $plan = \App\Models\SubscriptionPlan::create([
+            'name' => 'Pro', 'slug' => 'pro-catalog-test', 'price_monthly' => 0,
+            'max_staff' => 5, 'max_services' => -1, 'max_branches' => 0, 'is_active' => true,
+        ]);
+        \App\Models\StoreSubscription::create(['store_id' => $store->id, 'plan_id' => $plan->id, 'status' => 'active', 'starts_at' => now()->subDay()]);
 
         $response = $this->actingAs($user)->postJson("/api/v1/stores/{$store->id}/catalog", [
             'name' => 'Barong Tagalog',

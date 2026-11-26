@@ -3,6 +3,7 @@
 namespace App\Notifications;
 
 use App\Models\Store;
+use App\Support\PlanStartNote;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
 
@@ -33,10 +34,16 @@ class ShopLoginIssuedNotification extends Notification
     {
         $frontendUrl = env('FRONTEND_URL', 'http://localhost:3000');
 
-        return (new MailMessage)
+        $mail = (new MailMessage)
             ->subject('Your Shop Is Approved — Here\'s Your SUTURA Login')
             ->greeting('Hello '.$notifiable->name.',')
-            ->line($this->store->name.' has been approved and is now live on SUTURA.')
+            ->line($this->store->name.' has been approved and is now live on SUTURA.');
+        // Which plan started (a free trial says so, with its end date).
+        if ($plan = PlanStartNote::for($this->store)) {
+            $mail->line($plan);
+        }
+
+        return $mail
             ->line('Sign in on the **Shop** tab with:')
             ->line('**Login:** '.$this->loginEmail)
             ->line('**Temporary password:** '.$this->temporaryPassword)
@@ -50,7 +57,7 @@ class ShopLoginIssuedNotification extends Notification
         return [
             'type' => 'store_approved',
             'title' => 'Shop Approved',
-            'message' => $this->store->name.' has been approved. You now have full access to your dashboard.',
+            'message' => trim($this->store->name.' has been approved. '.(PlanStartNote::for($this->store) ?? 'You now have full access to your dashboard.')),
             'action_url' => '/dashboard',
             'store_id' => $this->store->id,
         ];

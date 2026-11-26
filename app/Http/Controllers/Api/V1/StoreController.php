@@ -672,7 +672,18 @@ class StoreController extends Controller
             $validated['is_hidden'] = true;
         }
 
+        $oldPhone = $store->phone;
         $store->update($validated);
+
+        // The main branch's number follows the shop's (it is what Search and the Map show), unless the branch was
+        // given a number of its own.
+        if (array_key_exists('phone', $validated) && $store->phone !== $oldPhone) {
+            $digits = fn ($v) => preg_replace('/\D+/', '', (string) $v);
+            $main = $store->branches()->where('is_main', true)->first();
+            if ($main && ($digits($main->contact_number) === '' || $digits($main->contact_number) === $digits($oldPhone))) {
+                $main->update(['contact_number' => $store->phone]);
+            }
+        }
 
         return response()->json([
             'success' => true,

@@ -49,7 +49,11 @@ class StoreServiceRequest extends FormRequest
             'service_types.*' => [Rule::in(Service::SERVICE_TYPES)],
             // One of the 4 approved services (CanonicalTaxonomy::SERVICE_GROUPS, 2026-10-14). The order
             // types below are worked out from it on save (Service::deriveOrderTypes), not ticked.
-            'service_category' => ['nullable', 'string', Rule::in(CanonicalTaxonomy::serviceGroups())],
+            'service_category' => ['nullable', 'string', Rule::in([...CanonicalTaxonomy::serviceGroups(), 'printing_sublimation', 'others', 'custom_costume_creation'])],
+            // Specification (Bongo's service form): the shop-page category chip — a standard one or the shop's own
+            // service name — and its service type (a uniform type, etc.; free text under "Others").
+            'showcase_category' => ['nullable', 'string', 'max:60'],
+            'service_leaf_type' => ['nullable', 'string', 'max:100'],
             // Garments it works on (old slugs accepted, saved as the garment they were merged into) and the
             // tasks it offers — which must belong to the chosen service.
             'garment_types' => ['nullable', 'array'],

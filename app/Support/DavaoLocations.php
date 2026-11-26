@@ -77,7 +77,27 @@ final class DavaoLocations
     private const OTHER_SPELLINGS = [
         'balengaeng' => 'Balenggaeng',
         'biao guianga' => 'Biao Guinga',
+        'tungakalan' => 'Tungkalan',
+        'leon garcia sr' => 'Leon Garcia',
     ];
+
+    /**
+     * The district of a barangay as the PSA PSGC list names it. PSGC marks a district's centre "(Pob.)"
+     * ("Talomo (Pob.)" is "Talomo Proper", "Barangay 1-A (Pob.)" is "Barangay 1-A"), and writes a few
+     * names differently; all 182 of Davao City's are covered (checked against psgc_areas, 2026-11-26).
+     */
+    public static function districtOfPsgcName(string $psgcName): ?string
+    {
+        $isCentre = (bool) preg_match('/\(\s*pob\.?\s*\)\s*$/iu', $psgcName);
+        $base = trim((string) preg_replace('/\(\s*pob\.?\s*\)\s*$/iu', '', $psgcName));
+        foreach (array_filter([$base, $isCentre || ! str_contains($base, ' ') ? $base.' Proper' : null]) as $candidate) {
+            if ($found = self::findBarangay($candidate)) {
+                return $found['district'];
+            }
+        }
+
+        return null;
+    }
 
     /** @return list<string> */
     public static function districts(): array

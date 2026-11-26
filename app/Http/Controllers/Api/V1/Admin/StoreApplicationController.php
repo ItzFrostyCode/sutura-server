@@ -99,6 +99,10 @@ class StoreApplicationController extends Controller
                     ? $login
                     : ShopLogin::suggest($store->name, $store->owner_id),
                 'login_domain' => ShopLogin::domain(),
+                // false: the owner signed up with their own email, which stays their login (nothing to issue).
+                // (Asked apart: the owner above is loaded without password_set_at, which is not sent out.)
+                'issues_login' => $store->application !== null && $store->owner_id !== null
+                    && ! \App\Models\User::whereKey($store->owner_id)->whereNotNull('password_set_at')->exists(),
                 'plan_payment' => $this->planPayment($store),
             ],
         ]);
@@ -158,8 +162,12 @@ class StoreApplicationController extends Controller
 
         $owner = $store->owner;
         // Stores created before applications existed already have a working
-        // owner login; credentials are only issued to applicants.
-        $issue = $owner && $store->application;
+        // owner login; credentials are only issued to applicants. An owner who
+        // made their own account (/signup/shop: own email + password, confirmed
+        // by link) also has one: their email stays their login. Only the
+        // application form's placeholder owner (no usable password yet) gets a
+        // shop login and a temporary password.
+        $issue = $owner && $store->application && $owner->password_set_at === null;
         $loginEmail = null;
         $temporaryPassword = null;
 

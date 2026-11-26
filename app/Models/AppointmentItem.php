@@ -16,15 +16,16 @@ class AppointmentItem extends Model
         'unit_price',
         'selected_size',
         'selected_color',
-        'add_ons',
         'specifications',
         'notes',
     ];
 
+    // Add-ons were removed (2026-11-26, to match Bongo's system): the old add_ons column is never shown.
+    protected $hidden = ['add_ons'];
+
     protected $casts = [
         'quantity' => 'integer',
         'unit_price' => 'decimal:2',
-        'add_ons' => 'array',
         'specifications' => 'array',
     ];
 

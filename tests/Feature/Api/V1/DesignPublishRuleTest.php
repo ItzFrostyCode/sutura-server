@@ -25,6 +25,12 @@ class DesignPublishRuleTest extends TestCase
         $this->owner->roles()->attach(Role::create(['name' => 'store_owner', 'description' => 'Store Owner']));
         $this->store = Store::create(['owner_id' => $this->owner->id, 'name' => 'Design Shop', 'slug' => 'design-shop', 'address' => '1 St',
             'city' => 'Davao City', 'province' => 'Davao del Sur', 'status' => 'approved', 'is_hidden' => false]);
+        // Catalog designs are a Pro feature (PlanGate): give the test shop an active Pro plan.
+        $plan = \App\Models\SubscriptionPlan::create([
+            'name' => 'Pro', 'slug' => 'pro-design-publish-test', 'price_monthly' => 0,
+            'max_staff' => 5, 'max_services' => -1, 'max_branches' => 0, 'is_active' => true,
+        ]);
+        \App\Models\StoreSubscription::create(['store_id' => $this->store->id, 'plan_id' => $plan->id, 'status' => 'active', 'starts_at' => now()->subDay()]);
     }
 
     private function url(string $p = ''): string

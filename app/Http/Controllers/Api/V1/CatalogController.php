@@ -373,6 +373,10 @@ class CatalogController extends Controller
      */
     public function store(Request $request, Store $store): JsonResponse
     {
+        // The catalog / portfolio of designs is a Pro feature (Visual Portfolio Gallery).
+        if ($denied = \App\Support\PlanGate::require($store, 'pro', 'Catalog designs')) {
+            return $denied;
+        }
         // 2-level taxonomy (2026-10-14): a garment from the list (old slugs too — saved as the garment they
         // were merged into) or a typed-in name, which goes to the System Admin for approval (customApparelTypeId).
         $garmentTypeRule = ['nullable', 'string', 'max:100'];
@@ -391,10 +395,6 @@ class CatalogController extends Controller
             'fabric_image_url' => 'nullable|string|max:500',
             'sizes' => 'nullable|array',
             'sizes.*' => 'string|max:50',
-            'add_ons' => 'nullable|array|max:30',
-            'add_ons.*.id' => 'nullable|string|max:50',
-            'add_ons.*.name' => 'required|string|max:100',
-            'add_ons.*.price' => 'required|numeric|min:0|max:999999.99',
             'description' => 'nullable|string',
             'garment_type' => $garmentTypeRule,
             'size_chart_image_url' => 'nullable|string|max:500',
@@ -436,7 +436,6 @@ class CatalogController extends Controller
             'color' => $validated['color'] ?? null,
             'fabric_image_url' => $validated['fabric_image_url'] ?? null,
             'sizes' => $validated['sizes'] ?? null,
-            'add_ons' => $validated['add_ons'] ?? null,
             'description' => $validated['description'] ?? null,
             'garment_type' => $validated['garment_type'] ?? null,
             // Made-to-order only — no ready-to-wear inventory or rental stock,
@@ -609,6 +608,10 @@ class CatalogController extends Controller
         if ($catalog->store_id !== $store->id) {
             return response()->json(['success' => false, 'message' => 'Unauthorized'], 403);
         }
+        // Editing designs is Pro too (deleting stays open, so a shop that moved down a plan can clear them).
+        if ($denied = \App\Support\PlanGate::require($store, 'pro', 'Catalog designs')) {
+            return $denied;
+        }
 
         // 2-level taxonomy (2026-10-14): a garment from the list (old slugs too — saved as the garment they
         // were merged into) or a typed-in name, which goes to the System Admin for approval (customApparelTypeId).
@@ -627,10 +630,6 @@ class CatalogController extends Controller
             'fabric_image_url' => 'nullable|string|max:500',
             'sizes' => 'nullable|array',
             'sizes.*' => 'string|max:50',
-            'add_ons' => 'nullable|array|max:30',
-            'add_ons.*.id' => 'nullable|string|max:50',
-            'add_ons.*.name' => 'required|string|max:100',
-            'add_ons.*.price' => 'required|numeric|min:0|max:999999.99',
             'description' => 'nullable|string',
             'garment_type' => $garmentTypeRule,
             'size_chart_image_url' => 'nullable|string|max:500',
@@ -697,7 +696,6 @@ class CatalogController extends Controller
             'color' => array_key_exists('color', $validated) ? $validated['color'] : $catalog->color,
             'fabric_image_url' => array_key_exists('fabric_image_url', $validated) ? $validated['fabric_image_url'] : $catalog->fabric_image_url,
             'sizes' => array_key_exists('sizes', $validated) ? $validated['sizes'] : $catalog->sizes,
-            'add_ons' => array_key_exists('add_ons', $validated) ? $validated['add_ons'] : $catalog->add_ons,
             'material' => array_key_exists('material', $validated) ? $validated['material'] : $catalog->material,
             'description' => array_key_exists('description', $validated) ? $validated['description'] : $catalog->description,
             'garment_type' => array_key_exists('garment_type', $validated) ? $validated['garment_type'] : $catalog->garment_type,

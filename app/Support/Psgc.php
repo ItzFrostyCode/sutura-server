@@ -38,7 +38,8 @@ class Psgc
     public static function districts(string $cityCode): array
     {
         if ($cityCode === self::DAVAO_CITY) {
-            return array_map(fn ($name) => ['code' => 'davao:'.$name, 'name' => $name], self::DAVAO_DISTRICTS);
+            // All 11 administrative districts (DavaoLocations), so every barangay has its district.
+            return array_map(fn ($name) => ['code' => 'davao:'.$name, 'name' => $name], DavaoLocations::districts());
         }
 
         return self::list('district', $cityCode);
@@ -47,16 +48,36 @@ class Psgc
     /** True when the barangay list depends on the district (Manila). */
     public static function districtRequired(string $cityCode): bool
     {
-        return $cityCode !== self::DAVAO_CITY && self::districts($cityCode) !== [];
+        // Davao City: its district is asked too, and narrows the barangays (DavaoLocations).
+        return $cityCode === self::DAVAO_CITY || self::districts($cityCode) !== [];
     }
 
-    /** Barangays of a city, or of one of its PSGC districts. Davao districts don't narrow it. */
+    /** Barangays of a city, or of one of its districts (a PSGC one, or one of Davao City's 11). */
     public static function barangays(string $cityCode, ?string $districtCode = null): array
     {
         if ($districtCode && ! str_starts_with($districtCode, 'davao:')) {
             return self::list('barangay', $districtCode);
         }
+        // Davao City: each barangay carries its district (picking a barangay fills it in), and a district narrows the list.
+        if ($cityCode === self::DAVAO_CITY) {
+            $all = Cache::remember(self::key('barangays:davao:with-district'), self::CACHE_SECONDS, fn () => array_map(
+                fn ($b) => $b + ['district' => DavaoLocations::districtOfPsgcName($b['name'])],
+                self::cityBarangays($cityCode),
+            ));
+            if (! $districtCode) {
+                return $all;
+            }
+            $district = substr($districtCode, strlen('davao:'));
 
+            return array_values(array_filter($all, fn ($b) => $b['district'] === $district));
+        }
+
+        return self::cityBarangays($cityCode);
+    }
+
+    /** @return array<int, array{code: string, name: string}> */
+    private static function cityBarangays(string $cityCode): array
+    {
         return Cache::remember(self::key("barangays:city:{$cityCode}"), self::CACHE_SECONDS, fn () => DB::table('psgc_areas')
             ->where('level', 'barangay')->where('city_code', $cityCode)
             ->orderBy('name')->get(['code', 'name'])
@@ -104,6 +125,12 @@ class Psgc
         $inArea = $barangay ? DB::table('psgc_areas')->where('level', 'barangay')->where('code', $barangay)->where('city_code', $city)
             ->when($district && ! str_starts_with($district, 'davao:'), fn ($q) => $q->where('parent_code', $district))
             ->value('name') : null;
+        // Davao City: the barangay must be in the district picked (the picker only lists those).
+        if ($inArea && $city === self::DAVAO_CITY && $names['district'] && DavaoLocations::districtOfPsgcName($inArea) !== $names['district']) {
+            $errors['barangay_code'] = 'That barangay isn’t in '.$names['district'].'. Choose one from the list.';
+
+            return ['ok' => false, 'errors' => $errors, 'names' => $names];
+        }
         $names['barangay'] = $inArea;
         if (! $inArea) {
             // Only a PSGC district (Manila) narrows the barangays; Davao's don't.

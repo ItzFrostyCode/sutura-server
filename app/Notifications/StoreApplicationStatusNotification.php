@@ -45,6 +45,7 @@ class StoreApplicationStatusNotification extends Notification implements ShouldQ
                 ->subject('Your Shop Has Been Approved — '.$this->store->name)
                 ->greeting('Hello '.$notifiable->name.',')
                 ->line($this->store->name.' has been reviewed and approved.')
+                ->line(\App\Support\PlanStartNote::for($this->store) ?? 'Your plan starts today.')
                 ->line('You now have full access to your Shop Owner Dashboard and your storefront is visible to customers.')
                 ->action('Go to Your Dashboard', $frontendUrl.'/dashboard');
         }
@@ -65,7 +66,7 @@ class StoreApplicationStatusNotification extends Notification implements ShouldQ
             'type' => 'store_'.$this->decision,
             'title' => $approved ? 'Shop Approved' : 'Shop Registration Rejected',
             'message' => $approved
-                ? $this->store->name.' has been approved. You now have full access to your dashboard.'
+                ? trim($this->store->name.' has been approved. '.(\App\Support\PlanStartNote::for($this->store) ?? 'You now have full access to your dashboard.'))
                 : $this->store->name.' was not approved. Reason: '.($this->store->rejection_reason ?: 'No reason was provided.'),
             'action_url' => $approved ? '/dashboard' : '/dashboard/settings',
             'store_id' => $this->store->id,

@@ -29,12 +29,15 @@ class OwnerSignupController extends Controller
     public function store(Request $request): JsonResponse
     {
         $data = $request->validate([
-            'email' => ['required', 'string', 'email:rfc', 'max:191'],
+            // dns: the part after @ must be a real mail domain (catches "gmaill.com" or a made-up domain). Whether the
+            // mailbox itself exists cannot be known without sending: that is what the emailed link proves.
+            'email' => ['required', 'string', 'email:rfc,dns', 'max:191'],
             // The site's one password rule (AppServiceProvider), same as customer sign-up.
             'password' => ['required', 'string', 'confirmed', Password::defaults()],
             'accept_terms' => ['accepted'],
         ], [
             'accept_terms.accepted' => 'Please agree to the Terms of Service and Privacy Policy to continue.',
+            'email.email' => 'This email address does not exist. Check the spelling, or use another email.',
         ]);
         $email = Str::lower(trim($data['email']));
 

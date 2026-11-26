@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1;
 use App\Http\Controllers\Controller;
 use App\Models\Store;
 use App\Models\StorePost;
+use App\Support\PlanGate;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -40,6 +41,11 @@ class StorePostController extends Controller
 
     public function store(Request $request, Store $store): JsonResponse
     {
+        // Portfolio posts are a Pro feature (delete stays open so downgraded shops can clean up old posts).
+        if ($denied = PlanGate::require($store, 'pro', 'Portfolio posts')) {
+            return $denied;
+        }
+
         $validated = $request->validate([
             'image_urls' => ['required', 'array', 'min:1', 'max:12'],
             'image_urls.*' => ['string', 'max:2048'],
@@ -59,6 +65,9 @@ class StorePostController extends Controller
     {
         if ($post->store_id !== $store->id) {
             return response()->json(['success' => false, 'message' => 'Not found'], 404);
+        }
+        if ($denied = PlanGate::require($store, 'pro', 'Portfolio posts')) {
+            return $denied;
         }
 
         $validated = $request->validate([

@@ -108,8 +108,10 @@ class AuthController extends Controller
     public function checkEmail(Request $request): JsonResponse
     {
         $email = Str::lower(trim((string) $request->validate(['email' => ['required', 'string', 'email:rfc', 'max:191']])['email']));
+        // deliverable: the domain takes mail (a made-up or misspelt domain does not). The shop sign-up refuses those.
+        $deliverable = \Illuminate\Support\Facades\Validator::make(['email' => $email], ['email' => 'email:dns'])->passes();
 
-        return response()->json(['success' => true, 'data' => ['available' => ! EmailAvailability::taken($email)]]);
+        return response()->json(['success' => true, 'data' => ['available' => ! EmailAvailability::taken($email), 'deliverable' => $deliverable]]);
     }
 
     public function login(LoginRequest $request): JsonResponse

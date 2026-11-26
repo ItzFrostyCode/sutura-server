@@ -66,6 +66,12 @@ class SmsController extends Controller
     public function settings(Request $request, Store $store): JsonResponse
     {
         abort_unless($request->user()->hasRole('store_owner'), 403, 'Only the shop owner can change how texts are sent.');
+        // Texting customers is a Pro feature: on a lower plan the only change allowed is turning texts off.
+        if ($request->input('sms_mode', 'off') !== 'off' || $request->has('sms_events')) {
+            if ($denied = PlanGate::require($store, 'pro', 'Text messages')) {
+                return $denied;
+            }
+        }
         $data = $request->validate([
             'sms_mode' => ['sometimes', 'in:off,review,auto'],
             'sms_events' => ['sometimes', 'array'],

@@ -98,68 +98,6 @@ final class DesignPricing
         return 0.0;
     }
 
-    /**
-     * Resolve selected add-ons against catalog design and parent service definitions.
-     * Prevents duplicate double-charging if the same add-on is listed on both levels.
-     *
-     * @param  array<int, string|array{id?:string, name?:string, label?:string}>|null  $selected
-     * @return array{items: list<array{name: string, price: float, level: string}>, total: float}
-     */
-    public static function resolveAddOns(?CatalogItem $item, ?Service $service, ?array $selected): array
-    {
-        if (empty($selected)) {
-            return ['items' => [], 'total' => 0.0];
-        }
-
-        // Available design add-ons (from catalog_items.add_ons)
-        $designAddOns = collect($item?->add_ons ?? [])
-            ->filter(fn ($a) => ! empty($a['name']) && isset($a['price']))
-            ->keyBy(fn ($a) => mb_strtolower(trim($a['name'])));
-
-        // Available service add-ons (from service_pricing)
-        $serviceAddOns = collect($service?->pricing ?? [])
-            ->filter(fn ($p) => ! empty($p->label) && (float) $p->amount > 0)
-            ->keyBy(fn ($p) => mb_strtolower(trim($p->label)));
-
-        $resolved = [];
-        $seen = [];
-
-        foreach ($selected as $sel) {
-            $key = is_array($sel) ? ($sel['name'] ?? $sel['label'] ?? null) : $sel;
-            if (! is_string($key) || trim($key) === '') {
-                continue;
-            }
-            $cleanKey = mb_strtolower(trim($key));
-            if (isset($seen[$cleanKey])) {
-                continue; // Do not allow duplicate double charge for same item
-            }
-            $seen[$cleanKey] = true;
-
-            // Design-level add-on takes priority if defined on the design
-            if ($designAddOns->has($cleanKey)) {
-                $d = $designAddOns->get($cleanKey);
-                $price = max(0.0, round((float) $d['price'], 2));
-                $resolved[] = [
-                    'name' => trim($d['name']),
-                    'price' => $price,
-                    'level' => 'design',
-                ];
-            } elseif ($serviceAddOns->has($cleanKey)) {
-                $s = $serviceAddOns->get($cleanKey);
-                $price = max(0.0, round((float) $s->amount, 2));
-                $resolved[] = [
-                    'name' => trim($s->label),
-                    'price' => $price,
-                    'level' => 'service',
-                ];
-            }
-        }
-
-        $total = round(array_sum(array_column($resolved, 'price')), 2);
-
-        return ['items' => $resolved, 'total' => $total];
-    }
-
     private static function result(string $mode, ?float $servicePrice, ?float $extra, ?float $amount, ?float $regularAmount): array
     {
         return [

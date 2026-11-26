@@ -73,7 +73,6 @@ class StoreAppointmentRequest extends FormRequest
             'items.*.unit_price' => ['nullable', 'numeric', 'min:0'],
             'items.*.selected_size' => ['nullable', 'string', 'max:50'],
             'items.*.selected_color' => ['nullable', 'string', 'max:50'],
-            'items.*.add_ons' => ['nullable', 'array'],
             'items.*.notes' => ['nullable', 'string', 'max:1000'],
             // What to do when a customer's online request is waiting for this time (the owner decides).
             'on_conflict' => ['nullable', Rule::in(Appointment::ON_CONFLICT)],

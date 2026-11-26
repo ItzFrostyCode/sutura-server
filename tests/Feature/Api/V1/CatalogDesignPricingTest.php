@@ -56,9 +56,6 @@ class CatalogDesignPricingTest extends TestCase
             'pricing_mode' => 'same',
             'price' => 0,
             'sizes' => ['S', 'M', '2XL (+₱50.00)'],
-            'add_ons' => [
-                ['name' => 'Chest Pocket', 'price' => 40.00],
-            ],
         ]);
         $pricingSame = DesignPricing::resolve($sameItem, $service);
         $this->assertEquals(500.00, $pricingSame['amount']);
@@ -105,17 +102,6 @@ class CatalogDesignPricingTest extends TestCase
         $this->assertEquals(50.00, DesignPricing::parseSizeExtra('2XL (+₱50.00)'));
         $this->assertEquals(120.50, DesignPricing::parseSizeExtra('3XL (+₱120.50)'));
         $this->assertEquals(0.00, DesignPricing::parseSizeExtra('Medium'));
-
-        // Add-ons resolution with safeguards against duplicate double charges
-        $resolved = DesignPricing::resolveAddOns($sameItem, $service->fresh(['pricing']), [
-            'Chest Pocket',
-            'Service Logo Embroidery',
-            'chest pocket', // duplicate: should be ignored
-        ]);
-        $this->assertCount(2, $resolved['items']);
-        $this->assertEquals(120.00, $resolved['total']);
-        $this->assertEquals('design', $resolved['items'][0]['level']);
-        $this->assertEquals('service', $resolved['items'][1]['level']);
     }
 
 }

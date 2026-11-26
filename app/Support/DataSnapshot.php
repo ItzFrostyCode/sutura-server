@@ -10,8 +10,8 @@ use Illuminate\Support\Facades\Schema;
 /**
  * The app's data as files: every table as JSON (database/snapshot/data/{table}.json) plus the uploaded files
  * (storage/app/public → database/snapshot/storage) and a manifest. Plain PHP (no mysqldump), so it works on macOS,
- * Windows and Linux, with MySQL or Postgres. Used by app:snapshot-export / app:snapshot-import and by SnapshotSeeder
- * (so `php artisan migrate:fresh --seed` gives back the same data). Sign-in tokens, sessions, caches and queues are
+ * Windows and Linux, with MySQL or Postgres. Used by app:snapshot-export / app:snapshot-import
+ * (import gives back the same data). Sign-in tokens, sessions, caches and queues are
  * never copied: they belong to one computer.
  */
 class DataSnapshot

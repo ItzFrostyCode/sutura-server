@@ -72,6 +72,7 @@ class PaymentMethodController extends Controller
             $data['store_branch_id'] = $branch;
         }
         $method = $store->paymentMethods()->create($data);
+        $this->syncShopGcash($store);
 
         return response()->json(['success' => true, 'data' => $method], 201);
     }
@@ -87,6 +88,7 @@ class PaymentMethodController extends Controller
         }
         $data = $request->validate($rules);
         $paymentMethod->update($data);
+        $this->syncShopGcash($store);
 
         return response()->json(['success' => true, 'data' => $paymentMethod->fresh()]);
     }
@@ -110,6 +112,7 @@ class PaymentMethodController extends Controller
                 return response()->json(['success' => false, 'message' => 'You can only change your own branch.'], 403);
             }
             $this->removeFromBranch($store, $paymentMethod, $fromBranch);
+            $this->syncShopGcash($store);
 
             return response()->json(['success' => true, 'scope' => 'branch']);
         }
@@ -119,8 +122,23 @@ class PaymentMethodController extends Controller
         }
         // Past payments keep their record (the link is nulled), so history survives.
         $paymentMethod->delete();
+        $this->syncShopGcash($store);
 
         return response()->json(['success' => true, 'scope' => $paymentMethod->store_branch_id ? 'branch' : 'shop']);
+    }
+
+    /**
+     * The shop's own GCash (stores.gcash_*, read by receipts and the booking deposit) always matches its active
+     * "Entire shop" GCash payment method — the one the storefront's Payment Method card and Payments → Methods edit.
+     */
+    private function syncShopGcash(Store $store): void
+    {
+        $gcash = $store->paymentMethods()->whereNull('store_branch_id')->where('kind', 'gcash')->where('is_active', true)->orderBy('id')->first();
+        $store->forceFill([
+            'gcash_number' => $gcash?->account_number,
+            'gcash_account_name' => $gcash?->account_name,
+            'gcash_qr_path' => $gcash?->qr_path,
+        ])->save();
     }
 
     /**
