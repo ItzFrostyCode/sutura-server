@@ -31,18 +31,24 @@ class StoreBranch extends Model
      */
     public static function placeFilter(Request $request): ?Closure
     {
+        // Province → city/municipality (PSGC codes, e.g. 112300000 Davao del Norte → 112314000 Tagum), then a
+        // Davao City district below that.
+        $province = trim($request->string('province_code')->toString());
+        $city = trim($request->string('city_code')->toString());
         $district = trim($request->string('district')->toString());
         $barangay = mb_strtolower(trim($request->string('barangay')->toString()));
         $terms = array_slice(array_filter(array_map(
             fn ($t) => mb_strtolower(trim($t)),
             explode('|', $request->string('area')->toString())
         ), fn ($t) => mb_strlen($t) >= 2), 0, 5);
-        if ($district === '' && $barangay === '' && $terms === []) {
+        if ($province === '' && $city === '' && $district === '' && $barangay === '' && $terms === []) {
             return null;
         }
 
-        return function ($branches) use ($district, $barangay, $terms) {
+        return function ($branches) use ($province, $city, $district, $barangay, $terms) {
             $branches->live()
+                ->when($province !== '', fn ($b) => $b->where('province_code', $province))
+                ->when($city !== '', fn ($b) => $b->where('city_code', $city))
                 ->when($district !== '', fn ($b) => $b->where('district', $district))
                 ->when($barangay !== '', fn ($b) => $b->whereRaw('LOWER(barangay) = ?', [$barangay]))
                 ->when($terms !== [], fn ($b) => $b->where(function ($w) use ($terms) {

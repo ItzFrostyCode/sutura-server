@@ -234,6 +234,12 @@ class Service extends Model
         return $this->hasMany(ServiceReview::class);
     }
 
+    /** Combo packages that include this service (restored 2026-11-28). */
+    public function packages(): \Illuminate\Database\Eloquent\Relations\BelongsToMany
+    {
+        return $this->belongsToMany(ServicePackage::class, 'service_package_items', 'service_id', 'service_package_id');
+    }
+
     public function saves(): HasMany
     {
         return $this->hasMany(ServiceSave::class);

@@ -18,8 +18,8 @@ class Psgc
 {
     public const DAVAO_CITY = '112402000';
 
-    /** Davao City districts used by the customer district filter. */
-    public const DAVAO_DISTRICTS = ['Poblacion', 'Talomo', 'Buhangin', 'Agdao', 'Toril', 'Bunawan', 'Calinan', 'Tugbok'];
+    /** Davao City's 11 districts, the same list as the customer district filter (DavaoLocations). */
+    public const DAVAO_DISTRICTS = ['Poblacion', 'Talomo', 'Agdao', 'Buhangin', 'Bunawan', 'Paquibato', 'Baguio', 'Calinan', 'Marilog', 'Toril', 'Tugbok'];
 
     /**
      * SUTURA serves Davao shops only, so the province picker offers the Davao

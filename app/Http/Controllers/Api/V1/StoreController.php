@@ -148,13 +148,13 @@ class StoreController extends Controller
         $query = Store::query()
             ->where('is_hidden', false)
             ->where('status', 'approved')
-            // SUTURA's own scope is Davao City — a server-side guarantee,
-            // not just a coincidence of the current seed data all happening
-            // to be Davao-based, so a future out-of-scope registration
-            // can't silently show up on the public discovery map/search.
+            // SUTURA's scope is the Davao provinces (Davao del Norte, del Sur, de Oro,
+            // Oriental, Occidental — the same list registration offers, Psgc::provinces).
+            // A server-side guarantee, so an out-of-scope shop can't show up on the
+            // public discovery map/search.
             ->where(function ($q) {
-                $q->where('city', 'like', '%Davao%')
-                    ->orWhere('province', 'like', '%Davao del Sur%');
+                $q->whereRaw('LOWER(province) LIKE ?', ['davao%'])
+                    ->orWhereRaw('LOWER(city) LIKE ?', ['%davao%']);
             });
 
         // What the search asks for — the work (make / alter & fix / customize), the tasks and the garments

@@ -125,7 +125,7 @@ class Appointment extends Model
         'store_id',
         'store_branch_id',
         'customer_id',
-        'service_id',
+        'service_id', 'service_package_id',
         'catalog_item_id',
         'selected_size',
         'selected_color',
@@ -221,6 +221,12 @@ class Appointment extends Model
     public function service(): BelongsTo
     {
         return $this->belongsTo(Service::class);
+    }
+
+    /** The combo package this came from (restored 2026-11-28, the team lead's combo packages). */
+    public function servicePackage(): BelongsTo
+    {
+        return $this->belongsTo(ServicePackage::class);
     }
 
     /** The catalog design this booking was made from, if any. */

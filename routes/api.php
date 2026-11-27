@@ -31,6 +31,8 @@ use App\Http\Controllers\Api\V1\PublicBookingController;
 use App\Http\Controllers\Api\V1\RecentlyViewedController;
 use App\Http\Controllers\Api\V1\ServiceController;
 use App\Http\Controllers\Api\V1\ServiceReviewController;
+use App\Http\Controllers\Api\V1\ServicePackageController;
+use App\Http\Controllers\Api\V1\ServicePackageReviewController;
 use App\Http\Controllers\Api\V1\StaffController;
 use App\Http\Controllers\Api\V1\StoreApplicationController;
 use App\Http\Controllers\Api\V1\StoreApplicationUpdateController;
@@ -187,6 +189,9 @@ Route::prefix('v1')->group(function () {
         // Service Ratings (Any authenticated user) — star-only, see ServiceReviewController.
         Route::post('/stores/{store:slug}/services/{service}/reviews', [ServiceReviewController::class, 'rate']);
         Route::get('/stores/{store:slug}/services/{service}/my-review', [ServiceReviewController::class, 'myRating']);
+        // Combo packages (restored 2026-11-28, the team lead's): a customer's star rating.
+        Route::post('/stores/{store:slug}/service-packages/{servicePackage}/reviews', [ServicePackageReviewController::class, 'rate']);
+        Route::get('/stores/{store:slug}/service-packages/{servicePackage}/my-review', [ServicePackageReviewController::class, 'myRating']);
         // Service Saves/Hearts — parity with catalog items above, services
         // never had a save/heart equivalent before this.
         Route::post('/stores/{store:slug}/services/{service}/save', [ServiceReviewController::class, 'toggleSave']);
@@ -292,6 +297,8 @@ Route::prefix('v1')->group(function () {
                 Route::get(MEASUREMENT_DETAIL_ROUTE, [MeasurementController::class, 'show']);
                 Route::post('/measurements', [MeasurementController::class, 'store']);
                 Route::put(MEASUREMENT_DETAIL_ROUTE, [MeasurementController::class, 'update']);
+                // The team lead's dashboard deletes a measurement profile (its whole version history).
+                Route::delete(MEASUREMENT_DETAIL_ROUTE, [MeasurementController::class, 'destroy']);
 
                 // Job Orders — staff can view and progress a job's production, but they
                 // cannot create one (owner / branch manager group below) or change anything
@@ -314,6 +321,8 @@ Route::prefix('v1')->group(function () {
                 // deciding (accept / decline / offer repair / refund) is owner + branch manager only, below.
                 Route::get('/jobs/{jobOrder}/claims', [\App\Http\Controllers\Api\V1\OrderClaimController::class, 'shopIndex']);
                 Route::post('/jobs/{jobOrder}/claims', [\App\Http\Controllers\Api\V1\OrderClaimController::class, 'shopStore'])->middleware('throttle:sensitive-writes');
+                // Photo for a claim filed at the counter (same as the team lead's server; his job page uses it).
+                Route::post('/claims/upload', [FileUploadController::class, 'store'])->middleware('throttle:uploads');
 
                 // Ordering flow (Flow 2). Everyone on the shop floor can see the readiness checklist;
                 // every set-up step (specs, measurements, materials, prices, approval, tailor planning,
@@ -388,6 +397,8 @@ Route::prefix('v1')->group(function () {
                 // appointment or job order needs to populate a service picker;
                 // managing services (create/update/delete) is owner-only below.
                 Route::get('/services', [ServiceController::class, 'index']);
+                // Combo packages list (Services → Packages tab): read by every shop role, like Services.
+                Route::get('/service-packages', [ServicePackageController::class, 'index']);
                 Route::get('/services/{service}', [ServiceController::class, 'show']);
 
                 // Staff & Branch directory (read-only) — staff, managers, and owners
@@ -453,6 +464,8 @@ Route::prefix('v1')->group(function () {
                 // Collect Payments → Digital Receipts: non-cash job-order payments to check.
                 Route::get('/job-payments', [JobOrderController::class, 'jobPayments']);
                 Route::post('/jobs/{jobOrder}/reject', [JobOrderController::class, 'rejectOrder']);
+                // The team lead's board: approve a pending order (due date, staff, rush) straight into production.
+                Route::post('/jobs/{jobOrder}/approve', [JobOrderController::class, 'approveOrder']);
                 // The only way to cancel: reason + how the customer agreed. The generic status update refuses 'cancelled'.
                 Route::post('/jobs/{jobOrder}/cancel', [\App\Http\Controllers\Api\V1\OrderCancelController::class, 'cancel']);
                 // The shop's mistake on a completed order: a linked follow-up order that starts in Confirmed at P0.
@@ -562,6 +575,10 @@ Route::prefix('v1')->group(function () {
                 Route::delete('/services/{service}', [ServiceController::class, 'destroy']);
                 // Services → Discount: % off every tier between two dates (or remove it).
                 Route::put('/services/{service}/discount', [ServiceController::class, 'setDiscount']);
+                // Combo packages: create / edit / delete (owner + branch manager, like Services).
+                Route::post('/service-packages', [ServicePackageController::class, 'store']);
+                Route::put('/service-packages/{servicePackage}', [ServicePackageController::class, 'update']);
+                Route::delete('/service-packages/{servicePackage}', [ServicePackageController::class, 'destroy']);
                 Route::delete('/services/{service}/discount', [ServiceController::class, 'removeDiscount']);
                 Route::post('/services/{service}/restore', [ServiceController::class, 'restore'])->whereNumber('service');
                 Route::post('/catalog', [CatalogController::class, 'store']);
@@ -729,6 +746,10 @@ Route::prefix('v1')->group(function () {
     Route::get('/public/services', [ServiceController::class, 'publicShowroom']);
     Route::get('/public/stores/{store:slug}', [StoreController::class, 'publicProfile']);
     Route::get('/public/stores/{store:slug}/services', [ServiceController::class, 'publicIndex']);
+    // Combo packages, public (search feed, a shop's packages, their ratings).
+    Route::get('/public/service-packages', [ServicePackageController::class, 'publicShowroom']);
+    Route::get('/public/stores/{store:slug}/service-packages', [ServicePackageController::class, 'publicIndex']);
+    Route::get('/public/stores/{store:slug}/service-packages/{servicePackage}/reviews', [ServicePackageReviewController::class, 'publicIndex']);
     Route::get('/public/stores/{store:slug}/payment-methods', [\App\Http\Controllers\Api\V1\PaymentMethodController::class, 'publicIndex']);
     Route::get('/public/stores/{store:slug}/posts', [StorePostController::class, 'publicIndex']);
     Route::get('/public/stores/{store:slug}/reviews', [StoreReviewController::class, 'publicIndex']);

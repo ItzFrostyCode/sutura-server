@@ -520,6 +520,14 @@ class StoreBranchController extends Controller
         }
 
         $unchanged = $branch !== null && $typed === trim((string) $branch->barangay);
+
+        // Outside Davao City (another city or municipality in the Davao provinces) there is no district list here:
+        // the barangay is kept as typed, and the admin checks the location before the branch is shown.
+        $city = mb_strtolower(trim((string) $request->input('city', $branch?->city ?? '')));
+        if ($city !== '' && ! in_array($city, ['davao city', 'city of davao', 'davao'], true)) {
+            return [$typed, null];
+        }
+
         $found = DavaoLocations::findBarangay($typed);
         $error = fn (string $message) => response()->json(['success' => false, 'message' => $message, 'errors' => ['barangay' => [$message]]], 422);
 

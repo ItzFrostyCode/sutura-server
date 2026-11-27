@@ -1516,11 +1516,10 @@ class JobOrderController extends Controller
         if (StaffJobUpdateGuard::appliesTo($request->user()) && StaffJobUpdateGuard::changesMoreThanProduction($jobOrder, $request->all())) {
             return response()->json(['success' => false, 'message' => StaffJobUpdateGuard::MESSAGE], 403);
         }
-        // Inside production the order moves only through Next / Back / Hold / Resume (OrderProductionController).
-        if (($validated['status'] ?? null) && $validated['status'] !== $jobOrder->status
-            && ($stop = OrderReadiness::productionJumpError($jobOrder, $jobOrder->status, $validated['status']))) {
-            return response()->json(['success' => false, 'message' => $stop], 422);
-        }
+        // The Orders pages are the team lead's again (2026-11-28): his board and Production tab move a job's stage with
+        // this same PUT, so stage moves are accepted here like on his server (the old Next/Back-only rule,
+        // OrderReadiness::productionJumpError, would refuse every one of them). Stage attribution and
+        // production_started_at are still recorded in applyUpdate().
 
         return $this->applyUpdate($request, $store, $jobOrder, $validated);
     }
@@ -2580,6 +2579,139 @@ class JobOrderController extends Controller
             'message' => 'Payment rejected.',
             'data' => $jobOrder->fresh(['customer', 'service', 'assignedStaff', 'payments.recordedBy:id,name', 'staffStages']),
         ]);
+    }
+
+    public function approveOrder(Request $request, Store $store, JobOrder $jobOrder): JsonResponse
+    {
+        if ($jobOrder->store_id !== $store->id) {
+            return response()->json(['success' => false, 'message' => 'Job order not found'], 404);
+        }
+
+        if ($denied = $this->branchAccessDenied($request, $jobOrder)) {
+            return $denied;
+        }
+
+        if ($jobOrder->status !== 'pending') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Only a pending order can be approved.',
+            ], 422);
+        }
+
+        // Same as a walk-in order: a due date is required (unless the order
+        // already has one), and staff can be assigned at the same time.
+        $validated = $request->validate([
+            'due_date' => [$jobOrder->due_date ? 'nullable' : 'required', 'date', 'after_or_equal:today'],
+            'assigned_staff_id' => ['nullable', 'integer', 'exists:users,id'],
+            // Take it as a rush order (the customer may have asked for it when ordering).
+            'rush' => ['nullable', 'boolean'],
+            'rush_fee' => ['nullable', 'numeric', 'min:0', 'max:9999999'],
+        ], [
+            'due_date.required' => 'Set a due date before approving this order.',
+            'due_date.after_or_equal' => 'The due date can\'t be in the past.',
+        ]);
+
+        $changes = ['status' => 'production'];
+        if (! empty($validated['due_date'])) {
+            $changes['due_date'] = $validated['due_date'];
+        }
+        if (! empty($validated['assigned_staff_id'])) {
+            if (! $store->staff()->where('user_id', $validated['assigned_staff_id'])->exists()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Pick a staff member from this shop.',
+                    'errors' => ['assigned_staff_id' => ['Not a staff member of this shop.']],
+                ], 422);
+            }
+            if ($wrongBranch = $this->staffFromOtherBranch($store, (int) $validated['assigned_staff_id'], $jobOrder->store_branch_id)) {
+                return $wrongBranch;
+            }
+            $changes['assigned_staff_id'] = (int) $validated['assigned_staff_id'];
+            $changes['assigned_to'] = (int) $validated['assigned_staff_id'];
+        }
+
+        // Rush: the fee goes on top of what is left to pay (total and balance both grow by
+        // it); what the customer already paid and the deposit they met stay as they were.
+        $rushFee = null;
+        if ($request->boolean('rush') && ! $jobOrder->is_rush) {
+            if ($request->filled('rush_fee')) {
+                $rushFee = round((float) $validated['rush_fee'], 2);
+            } else {
+                // Same default as a walk-in rush order: 30%, or 15% for a repeat customer (3+ orders).
+                $priorJobCount = JobOrder::where('store_id', $jobOrder->store_id)->where('customer_id', $jobOrder->customer_id)->count();
+                $rushFee = round((float) $jobOrder->total_amount * ($priorJobCount >= 3 ? 0.15 : 0.30), 2);
+            }
+        }
+
+        DB::transaction(function () use ($jobOrder, $changes, $rushFee, $store, $request) {
+            $locked = JobOrder::where('id', $jobOrder->id)->lockForUpdate()->firstOrFail();
+            if ($rushFee !== null) {
+                $changes['is_rush'] = true;
+                $changes['rush_fee'] = $rushFee;
+                if ($rushFee > 0) {
+                    $changes['total_amount'] = round((float) $locked->total_amount + $rushFee, 2);
+                    $changes['balance'] = round((float) $locked->balance + $rushFee, 2);
+                    if ($locked->payment_status === 'paid') {
+                        $changes['payment_status'] = 'partial';
+                    }
+                    $data = $locked->custom_order_data ?? [];
+                    $data['rush_fee_on_balance'] = number_format($rushFee, 2, '.', '');
+                    $changes['custom_order_data'] = $data;
+                }
+            }
+            $locked->update($changes);
+
+            if ($rushFee !== null) {
+                $store->auditLogs()->create([
+                    'user_id' => $request->user()->id,
+                    'action' => 'rush_fee_applied',
+                    'model_type' => JobOrder::class,
+                    'model_id' => $locked->id,
+                    'payload' => ['rush_fee' => $rushFee, 'added_to' => 'balance', 'on' => 'approval'],
+                    'ip_address' => $request->ip(),
+                ]);
+            }
+        });
+        $jobOrder->refresh();
+
+        SafeNotify::send($jobOrder->customer, new JobStatusUpdatedNotification($jobOrder, 'approved', $request->user()));
+
+        $this->notifyOwnerOfActivity($request, $store, [
+            'type' => 'job_approved',
+            'title' => 'Job Order Approved',
+            'message' => "{$jobOrder->order_number} ({$jobOrder->customer?->name}) approved and in production.",
+            'url' => '/dashboard/jobs/'.$jobOrder->id,
+            'extra' => ['job_order_id' => $jobOrder->id, 'order_number' => $jobOrder->order_number],
+        ], $jobOrder);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Job order approved and moved to production.',
+            'data' => $jobOrder->fresh(['customer', 'service', 'assignedStaff']),
+        ]);
+    }
+
+    /**
+     * A job can only be given to staff of its own branch, or to staff with no
+     * branch (they work across all branches). Someone assigned to another
+     * branch (e.g. that branch's manager) is refused. Returns the 422 to send,
+     * or null when the assignment is fine.
+     */
+    private function staffFromOtherBranch(Store $store, $staffUserId, $jobBranchId): ?JsonResponse
+    {
+        if (! $staffUserId || ! $jobBranchId) {
+            return null;
+        }
+        $profile = $store->staff()->where('user_id', $staffUserId)->with('branch:id,name')->first();
+        if ($profile && $profile->store_branch_id && (int) $profile->store_branch_id !== (int) $jobBranchId) {
+            return response()->json([
+                'success' => false,
+                'message' => 'That staff member works at '.($profile->branch?->name ?? 'another branch').'. Pick someone from this order\'s branch.',
+                'errors' => ['assigned_staff_id' => ['Staff from another branch can\'t take this order.']],
+            ], 422);
+        }
+
+        return null;
     }
 
     /**

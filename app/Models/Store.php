@@ -169,6 +169,12 @@ class Store extends Model
         return $this->hasMany(Service::class);
     }
 
+    /** The shop's combo packages (restored 2026-11-28). */
+    public function servicePackages(): HasMany
+    {
+        return $this->hasMany(ServicePackage::class);
+    }
+
     public function paymentMethods(): HasMany
     {
         return $this->hasMany(PaymentMethod::class);

@@ -160,12 +160,9 @@ class StoreApplicationRequest extends FormRequest
 
             // Non-strings (e.g. an array posted on purpose) already failed 'string'; treat them as empty.
             $s = fn ($v) => is_string($v) ? $v : null;
-            // SUTURA lists shops in Davao City: the shop and its branches must be there.
-            $outside = 'SUTURA is open to shops in Davao City for now.';
-            if ($s($this->city_code) && $s($this->city_code) !== \App\Support\Psgc::DAVAO_CITY) {
-                $add('city_code', $outside);
-            }
-            $shop = \App\Support\Psgc::resolve($s($this->province_code), $s($this->city_code), $s($this->district_code), $s($this->barangay_code));
+            // SUTURA lists shops in the Davao provinces: Psgc::resolve() refuses a province
+            // outside them and a city, district or barangay that doesn't belong to the one above it.
+            $shop =\App\Support\Psgc::resolve($s($this->province_code), $s($this->city_code), $s($this->district_code), $s($this->barangay_code));
             foreach ($shop['errors'] as $field => $message) {
                 $add($field, $message);
             }
@@ -174,10 +171,7 @@ class StoreApplicationRequest extends FormRequest
             $branches = $this->input('branches', []);
             foreach (is_array($branches) ? $branches : [] as $i => $branch) {
                 $branch = is_array($branch) ? $branch : [];
-                if ($s($branch['city_code'] ?? null) && $branch['city_code'] !== \App\Support\Psgc::DAVAO_CITY) {
-                    $add("branches.{$i}.city_code", 'Branch '.($i + 1).': '.$outside);
-                }
-                $r = \App\Support\Psgc::resolve($s($branch['province_code'] ?? null), $s($branch['city_code'] ?? null), $s($branch['district_code'] ?? null), $s($branch['barangay_code'] ?? null));
+                $r =\App\Support\Psgc::resolve($s($branch['province_code'] ?? null), $s($branch['city_code'] ?? null), $s($branch['district_code'] ?? null), $s($branch['barangay_code'] ?? null));
                 foreach ($r['errors'] as $field => $message) {
                     $add("branches.{$i}.{$field}", 'Branch '.($i + 1).': '.$message);
                 }

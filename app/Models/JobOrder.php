@@ -135,7 +135,7 @@ class JobOrder extends Model
     protected $appends = ['ordered_quantity', 'garment_count', 'sold_as'];
 
     protected $fillable = [
-        'order_number', 'tracking_code', 'intake_channel', 'fulfillment_type', 'store_id', 'store_branch_id', 'appointment_id', 'customer_id', 'service_id',
+        'order_number', 'tracking_code', 'intake_channel', 'fulfillment_type', 'store_id', 'store_branch_id', 'appointment_id', 'customer_id', 'service_id', 'service_package_id',
         'catalog_item_id', 'assigned_staff_id', 'assigned_to', 'measurement_id', 'measurement_source', 'quantity', 'total_amount',
         'balance', 'payment_status', 'status', 'due_date', 'notes',
         'custom_order_data',
@@ -241,6 +241,12 @@ class JobOrder extends Model
     public function service(): BelongsTo
     {
         return $this->belongsTo(Service::class)->withTrashed();
+    }
+
+    /** The combo package this came from (restored 2026-11-28, the team lead's combo packages). */
+    public function servicePackage(): BelongsTo
+    {
+        return $this->belongsTo(ServicePackage::class);
     }
 
     public function catalogItem(): BelongsTo

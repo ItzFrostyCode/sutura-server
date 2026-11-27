@@ -21,9 +21,15 @@ final class OrderReadiness
     /** Statuses after quality check has passed. */
     private const AFTER_QC = ['ready_for_pickup', 'ready_for_fitting', 'balance_handover'];
 
+    /**
+     * Off since 2026-11-28: the Orders pages (board, job page, customer tracker) are the team lead's again, and they
+     * have no quotation / confirmation / handover screens, so every order follows his simpler rules (a job on the
+     * old ordering flow would otherwise be stuck behind steps nobody can take). To turn the flow back on, return
+     * `$job->uses_confirmation_flow && ! $job->isRepairOnly()` again.
+     */
     public static function gated(JobOrder $job): bool
     {
-        return $job->uses_confirmation_flow && ! $job->isRepairOnly();
+        return false;
     }
 
     /** Verified money in, net of any discount (same formula as everywhere else: total - balance - discount). */

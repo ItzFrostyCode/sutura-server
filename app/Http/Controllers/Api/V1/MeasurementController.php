@@ -206,4 +206,24 @@ class MeasurementController extends Controller
             'data' => $nextVersion->load(self::RELATIONS),
         ]);
     }
+
+    public function destroy(Store $store, Measurement $measurement): JsonResponse
+    {
+        if ($measurement->store_id !== $store->id) {
+            return response()->json(['success' => false, 'message' => "This measurement isn't part of your shop."], 403);
+        }
+
+        // Deleting a profile removes its whole version history, not just the
+        // current snapshot — otherwise old versions would be left orphaned
+        // with no current row pointing at them.
+        Measurement::where('store_id', $store->id)
+            ->where('customer_id', $measurement->customer_id)
+            ->where('profile_name', $measurement->profile_name)
+            ->delete();
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Measurement deleted successfully',
+        ]);
+    }
 }

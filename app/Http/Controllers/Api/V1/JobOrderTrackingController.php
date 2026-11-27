@@ -30,7 +30,7 @@ class JobOrderTrackingController extends Controller
     {
         $jobOrders = JobOrder::where('customer_id', $request->user()->id)
             ->with([
-                'store:id,name,slug,logo_path', 'service:id,name,service_types', 'catalogItem:id,name',
+                'store:id,name,slug,logo_path', 'service:id,name,service_types,image_url', 'catalogItem:id,name,fabric_image_url', 'catalogItem.images:id,catalog_item_id,image_url,is_primary',
                 // Only the still-unverified GCash/PayMaya rows — these never
                 // touched balance/payment_status (JobOrderController::pay()),
                 // so without this the customer sees no acknowledgement at
@@ -70,6 +70,13 @@ class JobOrderTrackingController extends Controller
             'progress' => OrderProgress::for($jobOrder),
             'garment_category' => $jobOrder->garment_category,
             'catalog_item_name' => $jobOrder->catalogItem?->name,
+            // A thumbnail for My Orders: the order's own reference photo, else the design's or the service's picture
+            // (same order of fallbacks as myOrderDetail()'s reference_images).
+            'image' => ($jobOrder->reference_images[0] ?? null)
+                ?? $jobOrder->catalogItem?->images->firstWhere('is_primary', true)?->image_url
+                ?? $jobOrder->catalogItem?->images->first()?->image_url
+                ?? $jobOrder->catalogItem?->fabric_image_url
+                ?? $jobOrder->service?->image_url,
             'service_name' => $jobOrder->service?->name,
             'is_rush' => (bool) $jobOrder->is_rush,
             'due_date' => $jobOrder->due_date,
@@ -207,6 +214,9 @@ class JobOrderTrackingController extends Controller
                 // pasted, a reference link) — their data, customer-safe, so the order page shows them what they sent.
                 // Empty arrays fall back to the order's design/service image (computed above), never to a blank order.
                 'reference_images' => $references,
+                // Only what the customer attached themselves (reference_images above falls back to the design's or
+                // service's own picture, which must not be shown as "your photos").
+                'customer_photos' => array_values(array_filter($jobOrder->reference_images ?: [])),
                 'design_link' => $jobOrder->design_link,
                 'reference_link' => $jobOrder->reference_link,
                 'customer_material_status' => $jobOrder->customer_material_status,
@@ -411,12 +421,6 @@ class JobOrderTrackingController extends Controller
         ];
     }
 
-    /**
-     * Public tracker (DSD-02 WF-8, WD-11, WD-20). Answers with ONLY the customer-visible stage and the date it was
-     * last updated: never the customer, amounts, balance, payment status, notes, photos or appointments (those are in
-     * the signed-in account view). An unknown code, a malformed one and an order not yet authorized for production all
-     * get the same response, which never repeats the code that was sent.
-     */
     public function show(string $trackingCode): JsonResponse
     {
         $raw = strtoupper(trim($trackingCode));
@@ -424,23 +428,53 @@ class JobOrderTrackingController extends Controller
 
         // The random tracking code only. The order number (ORD-0001, 0002, …) is sequential and
         // repeats per shop, so accepting it would let anyone walk through other customers' orders.
-        $jobOrder = $normalized === '' || strlen($normalized) > 40 ? null : JobOrder::where('tracking_code', $raw)
+        $jobOrder = JobOrder::where('tracking_code', $raw)
             ->orWhereRaw("REPLACE(REPLACE(tracking_code, '-', ''), ' ', '') = ?", [$normalized])
+            ->with(['store:id,name,slug,logo_path', 'service:id,name,service_types', 'catalogItem:id,name', 'staffStages'])
             ->first();
 
-        $stage = $jobOrder ? PublicStage::of($jobOrder) : null;
-        if ($stage === null) {
+        if (! $jobOrder) {
             return response()->json([
                 'success' => false,
-                'message' => 'We could not find an order for that code. Check the code and try again.',
+                'message' => 'No order found for that tracking code. Double-check the code and try again.',
             ], 404);
         }
 
         return response()->json([
             'success' => true,
             'data' => [
-                'stage' => $stage,
-                'updated_on' => $jobOrder->updated_at?->timezone('Asia/Manila')->toDateString(),
+                'order_number' => $jobOrder->order_number,
+                'tracking_code' => $jobOrder->tracking_code,
+                'status' => $jobOrder->status,
+                'garment_category' => $jobOrder->garment_category,
+                'catalog_item_name' => $jobOrder->catalogItem?->name,
+                'service_name' => $jobOrder->service?->name,
+                // Combo packages were dropped in this system (no servicePackage relation), so always none.
+                'service_package' => null,
+                'is_rush' => (bool) $jobOrder->is_rush,
+                'due_date' => $jobOrder->due_date,
+                'estimated_ready_at' => $jobOrder->estimated_ready_at,
+                // Ready for Fitting: the customer should visit the shop by this date.
+                'fitting_visit_by' => $jobOrder->status === 'ready_for_fitting' ? $jobOrder->fittingVisitBy()?->toDateString() : null,
+                'fitting_visit_days' => $jobOrder->fittingVisitDays(),
+                'fitting_message' => $jobOrder->status === 'ready_for_fitting' ? $jobOrder->fittingMessage() : null,
+                'pipeline' => $this->pipelineFor($jobOrder),
+                'quantity' => $jobOrder->quantity,
+                'total_amount' => (float) $jobOrder->total_amount,
+                'balance' => (float) $jobOrder->balance,
+                'payment_status' => $jobOrder->payment_status,
+                'created_at' => $jobOrder->created_at,
+                'updated_at' => $jobOrder->updated_at,
+                'repair_note' => $jobOrder->custom_order_data['repair_note'] ?? null,
+                'customer_material_status' => $jobOrder->customer_material_status,
+                'progress_photos' => $jobOrder->progress_photos,
+                'stage_timestamps' => $this->buildStageTimestamps($jobOrder),
+                'appointments' => $this->buildCustomerSafeAppointments($jobOrder),
+                'store' => $jobOrder->store ? [
+                    'name' => $jobOrder->store->name,
+                    'slug' => $jobOrder->store->slug,
+                    'logo_path' => $jobOrder->store->logo_path,
+                ] : null,
             ],
         ]);
     }
