@@ -8,9 +8,23 @@ This is the Laravel API. The frontend lives in the sibling `sutura-client` repo 
 
 **Scope reference — check these before assuming a feature is done or missing**: `../sutura-client/docs/PRD.md` (roles, objectives, out-of-scope list) and `../sutura-client/docs/STATUS.md` (what is done or open). Any team member can work on any module (Shop Owner, Customer/Guest, Staff, Admin); there is no per-person module boundary to respect. Both docs can lag the shipped code — trust `app/Models/`/`routes/api.php` when they conflict.
 
+## Commit policy
+
+Don't commit after every small task/feature by default — that produces a wall of tiny commits the owner then has to clean up. When working through a list of several small fixes/features in one sitting, batch them and let the owner decide the commit boundaries, unless they've explicitly asked for a commit per item. Ask before committing if it's not already clear from context that they want it committed now.
+
+## Git workflow — commit directly to `main` (as of 2026-11-26)
+
+Jossua A. Bongo (leader) works on the whole system and commits **directly to `main`** in both `sutura-client` and `sutura-server`. Don't create, suggest or switch to feature branches, and don't sort changes by module for git purposes.
+
+- Commit and push only when asked, straight to `main`.
+- The old `feature/customer-module`, `feature/admin-module`, `feature/shop-owner-module` and `feature/staff-module` branches (created 2026-08-12 for a branch-per-module workflow) are no longer the workflow. Leave them alone; don't merge them or delete them unless asked.
+
 ## What SUTURA actually is
 
 A subscription-tiered (Basic/Pro/Premium), multi-branch platform connecting Davao City tailoring shops with customers: shop owners manage storefronts/staff/orders across branches, customers discover shops by garment specialization on a map and track order production in real time.
+
+> [!NOTE]
+> **Who does what:** **Jossua A. Bongo (leader) works on the whole system** — every module, frontend and backend, not only System Admin. Joshua Wayman A. Arabejo also develops Shop Owner, Customer and Staff (full-stack, AI-assisted). Renalyn C. Bulotano's real role is documentation/wording for the thesis papers, and Clareynz June A. Masudog's real role is finance/logistics (Claude AI subscription costs, printing/bond-paper for defense materials), not module development. Any module's code is in scope for whoever is working in this session — don't withhold edits on "this is a teammate's module" grounds. The formal module split (Shop Owner: Arabejo, Customer: Bulotano, Staff: Masudog, Admin: Bongo) is for the thesis papers only.
 
 ## The four roles → actual role strings
 

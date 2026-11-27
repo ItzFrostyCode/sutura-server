@@ -240,7 +240,7 @@ class AppointmentController extends Controller
     public function cancelMine(Request $request, Appointment $appointment): JsonResponse
     {
         if ($appointment->customer_id !== $request->user()->id) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
+            return response()->json(['success' => false, 'message' => "This appointment isn't yours."], 403);
         }
 
         if (! in_array($appointment->status, ['pending', 'confirmed'], true)) {
@@ -962,7 +962,7 @@ class AppointmentController extends Controller
         $status = 200;
 
         if ($appointment->store_id !== $store->id) {
-            $error = 'Unauthorized.';
+            $error = "This appointment isn't part of your shop.";
             $status = 403;
         } elseif ($denied = $this->branchAccessDenied($request, $appointment)) {
             return $denied;
@@ -1271,7 +1271,7 @@ class AppointmentController extends Controller
     public function arrive(Request $request, Store $store, Appointment $appointment): JsonResponse
     {
         if ($appointment->store_id !== $store->id) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
+            return response()->json(['success' => false, 'message' => "This appointment isn't part of your shop."], 403);
         }
         if ($denied = $this->branchAccessDenied($request, $appointment)) {
             return $denied;
@@ -1340,7 +1340,7 @@ class AppointmentController extends Controller
     public function complete(Request $request, Store $store, Appointment $appointment): JsonResponse
     {
         if ($appointment->store_id !== $store->id) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
+            return response()->json(['success' => false, 'message' => "This appointment isn't part of your shop."], 403);
         }
         if ($denied = $this->branchAccessDenied($request, $appointment)) {
             return $denied;
@@ -1447,7 +1447,7 @@ class AppointmentController extends Controller
     public function markNoOrder(Request $request, Store $store, Appointment $appointment): JsonResponse
     {
         if ($appointment->store_id !== $store->id) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
+            return response()->json(['success' => false, 'message' => "This appointment isn't part of your shop."], 403);
         }
         if ($denied = $this->branchAccessDenied($request, $appointment)) {
             return $denied;
@@ -1534,7 +1534,7 @@ class AppointmentController extends Controller
         $status = 200;
 
         if ($appointment->store_id !== $store->id) {
-            $error = 'Unauthorized.';
+            $error = "This appointment isn't part of your shop.";
             $status = 403;
         } elseif ($denied = $this->branchAccessDenied($request, $appointment)) {
             return $denied;
@@ -1596,7 +1596,7 @@ class AppointmentController extends Controller
     public function discard(Request $request, Store $store, Appointment $appointment): JsonResponse
     {
         if ($appointment->store_id !== $store->id) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
+            return response()->json(['success' => false, 'message' => "This appointment isn't part of your shop."], 403);
         }
         if ($denied = $this->branchAccessDenied($request, $appointment)) {
             return $denied;
@@ -1632,7 +1632,7 @@ class AppointmentController extends Controller
     public function reject(Request $request, Store $store, Appointment $appointment): JsonResponse
     {
         if ($appointment->store_id !== $store->id) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
+            return response()->json(['success' => false, 'message' => "This appointment isn't part of your shop."], 403);
         }
         if ($denied = $this->branchAccessDenied($request, $appointment)) {
             return $denied;
@@ -1687,7 +1687,7 @@ class AppointmentController extends Controller
     public function assign(Request $request, Store $store, Appointment $appointment): JsonResponse
     {
         if ($appointment->store_id !== $store->id) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
+            return response()->json(['success' => false, 'message' => "This appointment isn't part of your shop."], 403);
         }
         if ($denied = $this->branchAccessDenied($request, $appointment)) {
             return $denied;
@@ -1704,7 +1704,7 @@ class AppointmentController extends Controller
             if (! $isOwner) {
                 $profile = StaffProfile::where('user_id', $staffId)->where('store_id', $store->id)->first();
                 if (! $profile) {
-                    return response()->json(['success' => false, 'message' => 'That handler is not part of this store.'], 422);
+                    return response()->json(['success' => false, 'message' => 'That handler isn\'t part of this shop.'], 422);
                 }
                 // A branch appointment must be handled by someone assigned to that branch (exclude staff from other branches).
                 // Even the store owner cannot assign staff from another branch to this branch's appointment.
@@ -1742,7 +1742,7 @@ class AppointmentController extends Controller
     public function verifyPayment(Request $request, Store $store, Appointment $appointment): JsonResponse
     {
         if ($appointment->store_id !== $store->id) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized.'], 403);
+            return response()->json(['success' => false, 'message' => "This appointment isn't part of your shop."], 403);
         }
 
         if ($denied = $this->branchAccessDenied($request, $appointment)) {

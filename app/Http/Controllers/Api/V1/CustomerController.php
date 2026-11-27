@@ -24,7 +24,7 @@ class CustomerController extends Controller
     public function index(Request $request, Store $store): JsonResponse
     {
         if (! $request->user()->hasRole('store_owner') && ! $request->user()->hasRole('branch_manager') && ! $request->user()->hasRole('staff')) {
-            return response()->json(['message' => 'Unauthorized'], 403);
+            return response()->json(['message' => "Only shop accounts can do this."], 403);
         }
 
         // The Customers list: someone becomes the shop's customer when an order is made for them, or when the shop adds
@@ -139,7 +139,7 @@ class CustomerController extends Controller
     public function show(Request $request, Store $store, User $customer): JsonResponse
     {
         if (! $request->user()->hasRole('store_owner') && ! $request->user()->hasRole('branch_manager') && ! $request->user()->hasRole('staff')) {
-            return response()->json(['message' => 'Unauthorized'], 403);
+            return response()->json(['message' => "Only shop accounts can do this."], 403);
         }
 
         // Verify customer belongs to store
@@ -233,7 +233,7 @@ class CustomerController extends Controller
     public function measurements(Request $request, Store $store, User $customer): JsonResponse
     {
         if (! $request->user()->hasRole('store_owner') && ! $request->user()->hasRole('branch_manager') && ! $request->user()->hasRole('staff')) {
-            return response()->json(['message' => 'Unauthorized'], 403);
+            return response()->json(['message' => "Only shop accounts can do this."], 403);
         }
 
         // Same "belongs to this store" test as show() and update(): no other shop's customer is reachable here.
@@ -258,7 +258,7 @@ class CustomerController extends Controller
     public function store(Request $request, Store $store): JsonResponse
     {
         if (! $request->user()->hasRole('store_owner') && ! $request->user()->hasRole('branch_manager') && ! $request->user()->hasRole('staff')) {
-            return response()->json(['message' => 'Unauthorized'], 403);
+            return response()->json(['message' => "Only shop accounts can do this."], 403);
         }
 
         // A walk-in is registered with a name, a mobile number and a gender; the email is optional and normally left out.
@@ -388,7 +388,7 @@ class CustomerController extends Controller
     public function update(Request $request, Store $store, User $customer): JsonResponse
     {
         if (! $request->user()->hasRole('store_owner') && ! $request->user()->hasRole('branch_manager') && ! $request->user()->hasRole('staff')) {
-            return response()->json(['message' => 'Unauthorized'], 403);
+            return response()->json(['message' => "Only shop accounts can do this."], 403);
         }
 
         // Verify customer belongs to store

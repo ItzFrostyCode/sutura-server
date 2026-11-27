@@ -1441,7 +1441,7 @@ class JobOrderController extends Controller
     public function show(Request $request, Store $store, JobOrder $jobOrder): JsonResponse
     {
         if ($jobOrder->store_id !== $store->id) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized'], 403);
+            return response()->json(['success' => false, 'message' => "This job order isn't part of your shop."], 403);
         }
 
         if ($denied = $this->branchAccessDenied($request, $jobOrder)) {
@@ -1503,7 +1503,7 @@ class JobOrderController extends Controller
     public function update(UpdateJobOrderRequest $request, Store $store, JobOrder $jobOrder): JsonResponse
     {
         if ($jobOrder->store_id !== $store->id) {
-            return response()->json(['success' => false, 'message' => 'Unauthorized'], 403);
+            return response()->json(['success' => false, 'message' => "This job order isn't part of your shop."], 403);
         }
 
         if ($denied = $this->branchAccessDenied($request, $jobOrder)) {
