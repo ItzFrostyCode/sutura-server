@@ -26,18 +26,14 @@ class SubscriptionPlanSeeder extends Seeder
                 'description' => 'Perfect for independent tailors just getting started online.',
                 'price_monthly' => 299.00,
                 'price_yearly' => 2990.00,
-                'max_staff' => 2,
+                'max_staff' => 3,
                 'max_branches' => 0, // Main shop only (the Main Shop never counts)
                 'max_services' => 10,
                 'max_appointments_per_month' => 50,
                 'features' => [
-                    'Customer Management',
+                    'Customer & Measurement Records',
                     'Appointment Scheduling',
-                    'Order Tracking',
-                    'Measurement Recording',
-                    'Text-Only Profile',
-                    'Manual Updates (Web Portal)',
-                    'Standard Search Listing',
+                    'Job Order & Tracking',
                 ],
                 'is_active' => true,
             ]
@@ -50,24 +46,19 @@ class SubscriptionPlanSeeder extends Seeder
             ['slug' => 'pro'],
             [
                 'name' => 'Pro',
-                'description' => 'Grow faster with visibility tools, portfolio, and team management.',
+                'description' => 'For growing shops: more staff, catalog designs, reports and customer notifications.',
                 'price_monthly' => 799.00,
                 'price_yearly' => 7990.00,
-                'max_staff' => 5,
+                'max_staff' => 7,
                 'max_branches' => 0, // Main shop only (the Main Shop never counts)
                 'max_services' => 50,
                 'max_appointments_per_month' => 200,
                 'features' => [
                     'All Basic Plan Features',
-                    'Boosted Search Visibility',
-                    'Visual Portfolio Gallery',
-                    'Direct Customer Inquiries',
+                    'Catalog Designs',
                     'Visual Dashboard & Analytics',
                     'Sales & Staff Reports',
                     'SMS/Email Notifications',
-                    'Measurement History',
-                    'Multi-User Access',
-                    'Staff Management',
                 ],
                 'is_active' => true,
             ]
@@ -80,18 +71,17 @@ class SubscriptionPlanSeeder extends Seeder
             ['slug' => 'premium'],
             [
                 'name' => 'Premium',
-                'description' => 'Top-tier visibility, custom branding, and advanced reporting for serious stores.',
+                'description' => 'For shops with branches: featured listing, branch reports and income exports.',
                 'price_monthly' => 1999.00,
                 'price_yearly' => 19990.00,
-                'max_staff' => -1, // Unlimited
-                'max_branches' => -1, // Unlimited
+                'max_staff' => 12,
+                'max_branches' => 2, // Main shop + up to 2 branch shops
                 'max_services' => -1, // Unlimited
                 'max_appointments_per_month' => -1, // Unlimited
                 'features' => [
                     'All Pro Plan Features',
                     'Multi-Branch Management',
-                    'Custom Branding',
-                    'Featured Store Visibility (Top Placement)',
+                    'Featured Store Visibility',
                     'Branch Comparison Reports',
                     'Income & Receipt Exports',
                 ],

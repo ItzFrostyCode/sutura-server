@@ -37,17 +37,17 @@ class SubscriptionPlan extends Model
     protected $appends = ['display_features'];
 
     /**
-     * What plan cards show: the staff and branch limits written out from
-     * max_staff / max_branches (so an admin edit on the Plans page shows up
-     * everywhere at once), then the admin's own feature lines. `features`
-     * itself stays exactly as typed.
+     * What plan cards show: the staff, branch and service limits written out
+     * from max_staff / max_branches / max_services (so an admin edit on the
+     * Plans page shows up everywhere at once), then the admin's own feature
+     * lines. `features` itself stays exactly as typed.
      */
     public function getDisplayFeaturesAttribute(): array
     {
         $features = array_values(array_filter(
             $this->features ?? [],
-            // A hand-typed staff line would contradict the generated one.
-            fn ($f) => ! preg_match('/^(staff accounts|up to \d+ (staff|branch)|unlimited (staff|branch)|\d+ branch|main shop)/i', (string) $f),
+            // A hand-typed staff, branch or service-count line would contradict the generated one.
+            fn ($f) => ! preg_match('/^(staff accounts|up to \d+ (staff|branch|services?)|unlimited (staff|branch|services?)|\d+ branch|main shop|limited services?)/i', (string) $f),
         ));
 
         $staff = match (true) {
@@ -64,8 +64,15 @@ class SubscriptionPlan extends Model
             $branchLimit === 1 => 'Main shop + 1 branch shop',
             default => "Main shop + up to {$branchLimit} branch shops",
         };
+        // Every plan can add services; the plan only sets how many (ServiceController enforces max_services).
+        $services = match (true) {
+            $this->max_services === null => null,
+            (int) $this->max_services === -1 => 'Unlimited services',
+            (int) $this->max_services === 0 => null,
+            default => 'Up to '.(int) $this->max_services.' '.((int) $this->max_services === 1 ? 'service' : 'services'),
+        };
 
-        return array_values(array_filter([$staff, $branches, ...$features]));
+        return array_values(array_filter([$staff, $branches, $services, ...$features]));
     }
 
     public function subscriptions(): HasMany

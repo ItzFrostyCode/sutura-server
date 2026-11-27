@@ -203,14 +203,17 @@ class SubscriptionSwitcher
         // lift a moderation takedown.
         Store::where('id', $store->id)->whereNull('admin_hidden_at')->update(['is_hidden' => false]);
 
-        // "Featured Store Visibility (Top Placement)" is a Premium-plan perk
+        // "Featured Store Visibility" is a Premium-plan perk
         // — kept in sync automatically with whatever plan the store is on
         // right now, not a toggle the owner controls themselves. Every
         // subscribe/renew/upgrade/downgrade recomputes it here, so a
         // downgrade away from Premium loses featured placement immediately
         // instead of the column silently staying stale.
         Store::where('id', $store->id)->update([
-            'is_featured' => in_array('Featured Store Visibility (Top Placement)', $plan->features ?? [], true),
+            // Matches the line with or without the old "(Top Placement)" suffix.
+            'is_featured' => collect($plan->features ?? [])->contains(
+                fn ($f) => str_starts_with((string) $f, 'Featured Store Visibility')
+            ),
         ]);
 
         // Objective 7's "subscription activity" reporting needs a real
