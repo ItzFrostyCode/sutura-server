@@ -245,6 +245,13 @@ class StoreController extends Controller
                         $sq->whereRaw(self::SQL_LOWER_CATEGORY_LIKE, ['%'.$search.'%'])
                             ->orWhereRaw(self::SQL_LOWER_NAME_LIKE, ['%'.$search.'%']);
                     })
+                    ->orWhereHas('servicePackages', function ($pq) use ($search) {
+                        $pq->where('is_active', true)
+                            ->where(function ($ppq) use ($search) {
+                                $ppq->whereRaw(self::SQL_LOWER_NAME_LIKE, ['%'.$search.'%'])
+                                    ->orWhereRaw('LOWER(description) LIKE ?', ['%'.$search.'%']);
+                            });
+                    })
                     ->orWhereHas('catalogItems', function ($cq) use ($search) {
                         $cq->listed()
                             ->where(function ($ccq) use ($search) {

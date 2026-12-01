@@ -323,7 +323,8 @@ class Appointment extends Model
     public static function purposeFor(string $kind, ?string $requested, ?string $serviceCategory = null): string
     {
         if ($kind === 'shop') {
-            return in_array($requested, ['consultation', 'measurement', 'alteration', 'other'], true) ? $requested : 'consultation';
+            // Online bookings are limited to PUBLIC_TYPES by their own validation; the shop can also set fitting / pickup.
+            return in_array($requested, self::TYPES, true) ? $requested : 'consultation';
         }
 
         if ($serviceCategory === 'alterations_repairs') {

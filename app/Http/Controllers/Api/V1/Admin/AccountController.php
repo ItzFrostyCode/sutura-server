@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1\Admin;
 
 use App\Http\Controllers\Controller;
+use App\Models\RememberedDeviceToken;
 use App\Models\User;
 use App\Support\AdminAudit;
 use Illuminate\Http\JsonResponse;
@@ -60,6 +61,7 @@ class AccountController extends Controller
         $user->forceFill(['suspended_at' => now()])->save();
         // Sign them out everywhere now, not whenever their token expires.
         $user->tokens()->delete();
+        RememberedDeviceToken::revokeAllForUser($user->id);
 
         AdminAudit::record($request, 'account_suspended', User::class, $user->id, $user->email, reason: $validated['reason']);
 

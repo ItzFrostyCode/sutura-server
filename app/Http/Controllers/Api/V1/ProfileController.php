@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Models\RememberedDeviceToken;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -59,7 +60,7 @@ class ProfileController extends Controller
         ]);
         if (! empty($data['phone'])) {
             $normalized = \App\Support\PhoneNumber::normalize($data['phone']);
-            abort_if($normalized === null, 422, 'Enter a Philippine mobile number, like 0917 123 4567.');
+            abort_if($normalized === null, 422, 'Enter a valid contact number, like 0917 123 4567 or +639171234567.');
             $data['phone'] = $normalized;
         }
         $request->user()->update($data);
@@ -129,6 +130,7 @@ class ProfileController extends Controller
         // A changed password signs out every other device/tab (a stolen token dies with the
         // old password); the session making the change stays signed in.
         $user->tokens()->where('id', '!=', $user->currentAccessToken()?->id)->delete();
+        RememberedDeviceToken::revokeAllForUser($user->id);
 
         return response()->json([
             'success' => true,

@@ -6,6 +6,7 @@ use App\Support\CanonicalTaxonomy;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
@@ -53,7 +54,7 @@ class Service extends Model
 
     protected $fillable = [
         'status', 'price_display',
-        'measurement_requirement', 'fitting_requirement', 'payment_policy', 'payment_policy_percent',
+        'measurement_requirement', 'fitting_requirement', 'payment_policy', 'payment_policy_percent', 'rush_payment_policy',
         'store_id', 'name', 'description', 'category', 'categories', 'service_type', 'service_types', 'tags',
         // service_category: one of the 4 services (App\Support\CanonicalTaxonomy::SERVICE_GROUPS), additive to
         // the free-text category/categories above and the operational service_types below (derived from it).
@@ -66,7 +67,10 @@ class Service extends Model
         'garment_types', 'capabilities',
         'base_price', 'sale_price', 'sale_percent', 'sale_starts_at', 'sale_ends_at',
         'estimated_days', 'estimated_days_max', 'min_order_qty', 'is_active', 'custom_fields', 'roster_fields', 'image_url',
+        // The body measurements an order asks for and the extras it can take (App\Support\MeasurementTemplates).
+        'measurement_config', 'add_ons',
         'size_chart_image_url', 'size_chart_columns', 'size_chart_rows',
+        'standard_size_chart', 'size_guide',
         // Every Reference Chart image, in order; size_chart_image_url mirrors the first.
         'size_chart_image_urls',
         // Per-piece amount off when the customer brings their own fabric (null = none set).
@@ -97,9 +101,13 @@ class Service extends Model
         'custom_fields' => \App\Casts\ServiceQuestionsCast::class,
         'roster_fields' => \App\Casts\ServiceQuestionsCast::class.':roster',
         'tags' => 'array',
+        'measurement_config' => 'array',
+        'add_ons' => 'array',
         'size_chart_columns' => 'array',
         'size_chart_rows' => 'array',
         'size_chart_image_urls' => 'array',
+        'standard_size_chart' => 'array',
+        'size_guide' => 'array',
         'categories' => 'array',
         'service_types' => 'array',
         // 2-level taxonomy (2026-10-14): garments this service works on + the tasks it offers
@@ -214,6 +222,11 @@ class Service extends Model
         return $this->belongsTo(Store::class);
     }
 
+    public function sizingResources(): BelongsToMany
+    {
+        return $this->belongsToMany(SizingResource::class)->orderBy('name');
+    }
+
     public function pricing(): HasMany
     {
         return $this->hasMany(ServicePricing::class, 'service_id');
@@ -294,5 +307,29 @@ class Service extends Model
         }
 
         return round($amount * (100 - $this->sale_percent) / 100, 2);
+    }
+
+    /**
+     * Who supplies the fabric on an online order (2026-12-01), as three separate rules read from the service's own
+     * settings:
+     *  - accepts_own: the customer may bring their fabric. The shop tagged the service "Client-Supplied Fabric / Labor
+     *    Only" (capability labor_only), or set an own-fabric deduction.
+     *  - own_required: the customer must bring it. A labor-only service with no deduction is priced for the sewing
+     *    alone, so there is no shop fabric in its price to offer.
+     *  - deduction: what comes off each piece when the customer brings fabric (0 when none is set; never invented).
+     * Any other service uses the shop's fabric.
+     *
+     * @return array{accepts_own: bool, own_required: bool, deduction: float}
+     */
+    public function fabricRule(): array
+    {
+        $deduction = max(0.0, (float) ($this->own_fabric_deduction ?? 0));
+        $laborOnly = in_array('labor_only', (array) ($this->capabilities ?? []), true);
+
+        return [
+            'accepts_own' => $laborOnly || $deduction > 0,
+            'own_required' => $laborOnly && $deduction <= 0,
+            'deduction' => $deduction,
+        ];
     }
 }

@@ -9,6 +9,7 @@ use App\Models\Appointment;
 use App\Models\CatalogItem;
 use App\Models\JobOrder;
 use App\Models\Measurement;
+use App\Models\OrderRosterImport;
 use App\Models\Payment;
 use App\Models\PaymentMethod;
 use App\Models\Service;
@@ -19,11 +20,16 @@ use App\Rules\SafeLink;
 use App\Support\DesignPricing;
 use App\Support\JobMeasurementSync;
 use App\Support\JobOrderPurger;
+use App\Support\JobOrderRosterService;
+use App\Support\MeasurementTemplates;
 use App\Support\OrderNumber;
 use App\Support\OrderReadiness;
 use App\Support\OrderRequirements;
+use App\Support\RosterImportService;
+use App\Support\RosterMeasurementRules;
 use App\Support\SafeNotify;
 use App\Support\StaffJobUpdateGuard;
+use App\Support\StandardSizeCharts;
 use App\Models\User;
 use App\Notifications\AppointmentStatusNotification;
 use App\Notifications\CustomerPaymentRejectedNotification;
@@ -185,6 +191,12 @@ class JobOrderController extends Controller
             'reference_images.*' => 'string|max:1000',
         ]);
 
+        $canonicalContact = \App\Support\PhoneNumber::normalize((string) $validated['contact_phone']);
+        $validated['contact_phone'] = $canonicalContact;
+        if ($canonicalContact && $request->user()->phone !== $canonicalContact) {
+            $request->user()->update(['phone' => $canonicalContact]);
+        }
+
         $service = Service::where('id', $validated['service_id'])
             ->where('store_id', $store->id)
             ->first();
@@ -277,6 +289,19 @@ class JobOrderController extends Controller
             return response()->json(['success' => false, 'message' => 'For team or bulk orders, use the bulk order form.'], 422);
         }
 
+        $quantity = max(1, (int) ($validated['quantity'] ?? 1));
+        if ((int) $service->min_order_qty > 1 && $quantity < (int) $service->min_order_qty) {
+            $minimum = (int) $service->min_order_qty;
+
+            return response()->json([
+                'success' => false,
+                'code' => 'below_minimum',
+                'minimum' => $minimum,
+                'quantity' => $quantity,
+                'message' => "This service requires a minimum order of {$minimum} pieces.",
+            ], 422);
+        }
+
         $branch = ! empty($validated['store_branch_id'])
             ? $store->branches()->where('id', $validated['store_branch_id'])->first()
             : null;
@@ -329,8 +354,13 @@ class JobOrderController extends Controller
             // A combo package ordered as one set: service_id is one of its services
             // (its questions and sizing are used); the price is the bundle price.
             'service_package_id' => 'nullable|integer',
-            // Philippine mobile: 11 digits starting with 09 (e.g. 09171234567).
-            'contact_phone' => ['required', 'string', 'regex:/^09\d{9}$/'],
+            // Contact numbers are canonicalized below; this accepts Philippine
+            // 09/+63/63 forms and valid international or domestic numbers.
+            'contact_phone' => ['required', 'string', 'max:30', function (string $attribute, mixed $value, \Closure $fail) {
+                if (\App\Support\PhoneNumber::normalize((string) $value) === null) {
+                    $fail('Enter a valid contact number, for example 0917 123 4567 or +639171234567.');
+                }
+            }],
             'store_branch_id' => 'nullable|integer',
 
             // individual = for one person; bulk = a Group order (a name and a size per person, see 'roster').
@@ -338,7 +368,7 @@ class JobOrderController extends Controller
             // How the shop gets one person's sizes: saved profile, a chart size, their own numbers, or the shop measures.
             'measurement_source' => 'nullable|in:saved,standard,own,shop',
             // The fit one person is cut for (Men's / Ladies' / Kids); optional, describes the garment, not the person.
-            'cut' => ['nullable', 'string', Rule::in(["Men's", "Ladies'", 'Kids'])],
+            'cut' => ['nullable', 'string', Rule::in(StandardSizeCharts::CUTS)],
             'measurement_id' => 'nullable|integer',
             // A design of this shop picked as the style to follow (its photo becomes the first reference).
             'catalog_item_id' => 'nullable|integer',
@@ -347,14 +377,24 @@ class JobOrderController extends Controller
             'individual_measurements.*' => 'nullable',
             // What the person gets (top, bottom or both): asked first, before any size, whenever the service needs sizing.
             'measure_area' => 'nullable|in:top,bottom,both',
-            // A Group order: one row per person. size is a chart size or "Custom Fit" (then fit_metrics holds the
-            // person's measurements, in roster_unit). The size counts are worked out from the rows.
-            'roster' => 'required_if:order_mode,bulk|array|max:500',
-            'roster.*.player_name' => 'required|string|max:100',
-            'roster.*.measure_area' => 'nullable|in:top,bottom,both',
+            // The sleeve length, when the service offers two or more (measurement_config.sleeve_styles).
+            'sleeve_style' => ['nullable', Rule::in(\App\Support\MeasurementTemplates::SLEEVE_STYLES)],
+            // Extras from the service's own list, by name (priced on the server, per piece).
+            'add_ons' => 'nullable|array|max:20',
+            'add_ons.*' => 'string|max:60',
+            // A Group order: flat roster OR normalized recipients OR staged spreadsheet import (1,500+ capable).
+            'roster' => 'nullable|array|max:2500',
+            'roster.*.player_name' => 'required_with:roster|string|max:100',
+            'roster.*.measure_area' => 'nullable|in:top,bottom,both,one_piece,other',
+            'roster.*.garment_part' => 'nullable|in:top,bottom,both,one_piece,other',
             // This person's own option (Complete set / Blouse only...); empty = the order's option.
             'roster.*.pricing_id' => 'nullable|integer',
-            'roster.*.size' => 'required|string|max:50',
+            'roster.*.qty' => 'nullable|integer|min:1|max:2500',
+            'roster.*.quantity' => 'nullable|integer|min:1|max:2500',
+            'roster.*.cut' => ['nullable', 'string', Rule::in(StandardSizeCharts::CUTS)],
+            'roster.*.sizing_method' => 'nullable|in:standard,custom,saved,shop',
+            'roster.*.measurement_id' => 'nullable|integer',
+            'roster.*.size' => 'required_with:roster|string|max:50',
             'roster.*.bottom_size' => 'nullable|string|max:50',
             'roster.*.fit_metrics' => 'nullable|array',
             // The service's own list columns (Jersey Number, Position…), keyed by the column's label.
@@ -362,7 +402,14 @@ class JobOrderController extends Controller
             'roster.*.extra.*' => 'nullable|string|max:100',
             // A number, optionally with its unit ("90 cm") when that one value was typed in the other unit.
             'roster.*.fit_metrics.*' => ['nullable', 'regex:/^\s*\d+(\.\d+)?\s*(in|cm)?\s*$/i'],
+            'roster.*.notes' => 'nullable|string|max:500',
             'roster_unit' => 'nullable|in:in,cm',
+            ...RosterMeasurementRules::normalizedPayloadRules($store->id),
+            // A customer's order takes only the shop's four cuts, the same for one person, each garment and each person
+            // (2026-12-01; the shop's own job form keeps its rules).
+            'items.*.cut' => ['nullable', 'string', Rule::in(StandardSizeCharts::CUTS)],
+            'recipients.*.cut' => ['nullable', 'string', Rule::in(StandardSizeCharts::CUTS)],
+            'recipients.*.items.*.cut' => ['nullable', 'string', Rule::in(StandardSizeCharts::CUTS)],
             'team_name' => 'nullable|string|max:255',
             // Who will wear it when that is not the customer (a child, a relative): keeps their measurements apart from the customer's own.
             'wearer_name' => 'nullable|string|max:120',
@@ -382,11 +429,12 @@ class JobOrderController extends Controller
             'reference_images.*' => 'string|max:1000',
             'reference_link' => ['nullable', 'string', 'max:500', new SafeLink],
 
-            'quantity' => 'required_if:order_mode,individual|nullable|integer|min:1|max:500',
+            'quantity' => 'required_without_all:roster,recipients,items,roster_import_id|nullable|integer|min:1|max:5000',
             'rush_requested' => 'nullable|boolean',
             'needed_by' => 'nullable|date|after:today',
             // Only the customer's preference: nothing is paid with the request.
-            'payment_term' => 'required|in:full,downpayment',
+            // Older screens still send it; the shop's rule decides what is paid now (OrderRequirements::forOrder).
+            'payment_term' => 'nullable|in:full,downpayment',
             // How they plan to pay once the shop confirms the price: GCash (proof sent from My Orders) or cash at the shop.
             'payment_method' => 'nullable|in:gcash,cash',
             // Paid up front by GCash only (team lead's rule): the shop's GCash account + the customer's receipt.
@@ -421,7 +469,30 @@ class JobOrderController extends Controller
             return response()->json(['success' => false, 'message' => 'Repairs use the repair request form instead.'], 422);
         }
 
-        // A service with several pricing lines needs one picked; a single line is implied.
+        // Who supplies the fabric follows the service (Service::fabricRule): a combo set is one bundle price with the
+        // shop's fabric; a labor-only service sews the customer's fabric; only a service that takes it may get it.
+        $fabric = $package ? ['accepts_own' => false, 'own_required' => false] : $service->fabricRule();
+        if ($validated['material_source'] === 'customer_supplied' && ! $fabric['accepts_own']) {
+            return response()->json([
+                'success' => false,
+                'message' => "This service uses the shop's fabric. To bring your own, book an appointment with the shop.",
+                'errors' => ['material_source' => ["This service uses the shop's fabric."]],
+            ], 422);
+        }
+        if ($validated['material_source'] !== 'customer_supplied' && $fabric['own_required']) {
+            return response()->json([
+                'success' => false,
+                'message' => 'This service sews your own fabric. Choose "I\'ll bring my own fabric".',
+                'errors' => ['material_source' => ['This service needs your own fabric.']],
+            ], 422);
+        }
+
+        // A service with several pricing lines needs one picked (or supplied per item/recipient); a single line is implied.
+        $hasStructuredLines = ! empty($validated['items'])
+            || ! empty($validated['recipients'])
+            || ! empty($validated['roster_import_id'])
+            || (! empty($validated['roster']) && collect($validated['roster'])->every(fn ($r) => ! empty($r['pricing_id'])));
+
         $pricing = null;
         if ($package) {
             // A package has one bundle price; its services' own price options don't apply.
@@ -432,7 +503,7 @@ class JobOrderController extends Controller
             }
         } elseif ($service->pricing->count() === 1) {
             $pricing = $service->pricing->first();
-        } elseif ($service->pricing->count() > 1) {
+        } elseif ($service->pricing->count() > 1 && ! $hasStructuredLines) {
             return response()->json([
                 'success' => false,
                 'message' => 'Please choose an option for this service.',
@@ -450,41 +521,101 @@ class JobOrderController extends Controller
             $validated['measure_area'] = $pricing->covers;
         }
 
+        // The service decides the measurements (2026-11-29): the customer picks the service, never Top / Bottom / Set.
+        // A combo set asks for what all of its services ask for together.
+        $measureConfig = $package
+            ? \App\Support\MeasurementTemplates::combine($package->services->map(fn ($s) => \App\Support\MeasurementTemplates::forService($s->loadMissing('pricing')))->all())
+            : \App\Support\MeasurementTemplates::forService($service);
+        // Only a config the shop saved is enforced; a service not set up yet keeps working as before (its worked-out
+        // config asks for nothing new: the part sent by the order form, every field optional).
+        $configured = $package
+            ? $package->services->contains(fn ($s) => is_array($s->measurement_config))
+            : is_array($service->measurement_config);
+        if ($configured && $measureConfig['profile'] !== 'none' && ! ($pricing && in_array($pricing->covers, ServicePricing::COVERS, true))) {
+            $validated['measure_area'] = \App\Support\MeasurementTemplates::areaFor($measureConfig['profile']);
+        }
+        // How the customer gives their size must be one the shop offers on this service.
+        $source = $validated['measurement_source'] ?? null;
+        if ($configured && $validated['order_mode'] === 'individual' && $measureConfig['profile'] !== 'none') {
+            if ($source === 'standard' && ! in_array('standard', $measureConfig['sizing'], true)) {
+                return response()->json(['success' => false, 'message' => 'This service is made to your measurements only.', 'errors' => ['measurement_source' => ['Give your measurements for this service.']]], 422);
+            }
+            if (in_array($source, ['own', 'saved', 'shop'], true) && ! in_array('custom', $measureConfig['sizing'], true)) {
+                return response()->json(['success' => false, 'message' => 'This service comes in standard sizes only. Choose your size.', 'errors' => ['measurement_source' => ['Choose a standard size.']]], 422);
+            }
+        }
+        if (! empty($validated['sleeve_style']) && ! in_array($validated['sleeve_style'], $measureConfig['sleeve_styles'], true)) {
+            return response()->json(['success' => false, 'message' => 'That sleeve length is not offered for this service.', 'errors' => ['sleeve_style' => ['Pick one of the sleeve lengths offered.']]], 422);
+        }
+
         // The service decides first whether any body sizing is asked at all (see "Sizing" below); the typed points only
-        // ever come from the covered part: top = chest, shoulders, sleeve, neck, length; bottom = waist, hips, inseam.
+        // ever come from the covered part.
         $area = $validated['measure_area'] ?? null;
         // An option that says what it covers decides it for everyone on a group order; otherwise each person may differ.
         $areaLocked = $pricing && in_array($pricing->covers, ServicePricing::COVERS, true);
-        $pointsByArea = ['top' => ['chest', 'shoulders', 'sleeve', 'neck', 'length'], 'bottom' => ['waist', 'hips', 'inseam']];
-        $allowedPoints = match ($area) {
-            'top' => $pointsByArea['top'],
-            'bottom' => $pointsByArea['bottom'],
-            default => [...$pointsByArea['top'], ...$pointsByArea['bottom']],
-        };
+        // Every measurement of the part (2026-12-01): the configured ones, the ones the order form asks by default
+        // (top_length, pants_length, thigh, leg_opening, armhole…) and the ones added with "Add a measurement", plus the
+        // old "length". Before, a service with no saved config kept only 8 keys and dropped top_length / pants_length.
+        $allowedPoints = MeasurementTemplates::orderKeys($configured && $measureConfig['profile'] !== 'none'
+            ? $measureConfig['profile']
+            : MeasurementTemplates::profileForPart($area));
 
-        // Only the walk-in form's measurement fields, each a plain number.
+        // Only measurement fields, each a plain number (inches up to 80, centimeters up to 200, like the order form).
         $measurements = null;
         if ($validated['order_mode'] === 'individual' && ! empty($validated['individual_measurements'])) {
-            $measurements = ['unit' => $validated['individual_measurements']['unit'] ?? 'in'];
-            foreach ($allowedPoints as $key) {
-                $value = $validated['individual_measurements'][$key] ?? null;
-                if ($value === null || $value === '') {
-                    continue;
-                }
-                // Inches go up to 80 and centimeters up to 200 (the same limits as the order form).
-                $max = ($measurements['unit'] ?? 'in') === 'cm' ? 200 : 80;
-                if (! is_numeric($value) || $value <= 0 || $value > $max) {
+            $typed = MeasurementTemplates::cleanOrderMetrics($validated['individual_measurements'], $allowedPoints);
+            if ($typed['bad_key'] !== null) {
+                return response()->json([
+                    'success' => false,
+                    'message' => "Measurements must be above 0 and at most {$typed['max']} {$typed['unit']}.",
+                    'errors' => ["individual_measurements.{$typed['bad_key']}" => ["Enter a number from 0 to {$typed['max']}."]],
+                ], 422);
+            }
+            $measurements = $typed['metrics'];
+        }
+        // Typed measurements: every one the shop marked required on this service must be there (optional ones may stay
+        // empty). The shop measuring, a saved profile or a standard size don't need them typed.
+        if ($configured && $validated['order_mode'] === 'individual' && $source === 'own' && $measureConfig['profile'] !== 'none') {
+            foreach ($measureConfig['fields'] as $key => $rule) {
+                if ($rule === 'required' && ! isset($measurements[$key])) {
+                    $label = ucfirst(str_replace('_', ' ', $key));
+
                     return response()->json([
                         'success' => false,
-                        'message' => "Measurements must be above 0 and at most {$max} {$measurements['unit']}.",
-                        'errors' => ["individual_measurements.$key" => ["Enter a number from 0 to {$max}."]],
+                        'message' => "Enter your {$label} measurement. This service needs it.",
+                        'errors' => ["individual_measurements.$key" => ["Enter your {$label}."]],
                     ], 422);
                 }
-                $measurements[$key] = (string) (0 + $value);
             }
-            if (count($measurements) === 1) {
-                $measurements = null;
+        }
+
+        // Each garment of a mixed order (and each person's garments) is checked like one person's measurements: the
+        // part's keys only, each a number within the unit's limit. Before, any key and any text was kept as it came.
+        $lineSets = [];
+        foreach ((array) ($validated['items'] ?? []) as $i => $line) {
+            $lineSets["items.$i"] = $line;
+        }
+        foreach ((array) ($validated['recipients'] ?? []) as $r => $person) {
+            foreach ((array) ($person['items'] ?? []) as $i => $line) {
+                $lineSets["recipients.$r.items.$i"] = $line;
             }
+        }
+        foreach ($lineSets as $path => $line) {
+            if (! is_array($line) || ! is_array($line['metrics'] ?? null)) {
+                continue;
+            }
+            $typed = MeasurementTemplates::cleanOrderMetrics(
+                $line['metrics'],
+                MeasurementTemplates::orderKeys(MeasurementTemplates::profileForPart($line['garment_part'] ?? $line['measure_area'] ?? null)),
+            );
+            if ($typed['bad_key'] !== null) {
+                return response()->json([
+                    'success' => false,
+                    'message' => "Measurements must be above 0 and at most {$typed['max']} {$typed['unit']}.",
+                    'errors' => ["$path.metrics.{$typed['bad_key']}" => ["Enter a number from 0 to {$typed['max']}."]],
+                ], 422);
+            }
+            data_set($validated, "$path.metrics", $typed['metrics']);
         }
 
         // A Group order: only for a service that takes them, and with at least the shop's group minimum of people.
@@ -494,6 +625,10 @@ class JobOrderController extends Controller
         $sizeBreakdownBottom = null;
         $roster = null;
         $rowPricings = [];
+        $stagedImport = null;
+        $preparedNormalized = null;
+        $usingStructuredOrder = false;
+
         // A team / uniform service sold by the batch (its only order type is bulk) takes group orders only.
         if ($validated['order_mode'] === 'individual' && $service->service_types === [Service::TYPE_BULK_SUBLIMATION]) {
             return response()->json(['success' => false, 'message' => 'This service is for group orders: list each person with their size.'], 422);
@@ -504,101 +639,175 @@ class JobOrderController extends Controller
             if ($groupMin < 2) {
                 return response()->json(['success' => false, 'message' => 'This service does not take group orders online. Order for one person, or message the shop.'], 422);
             }
-            $rows = array_values($validated['roster'] ?? []);
-            if (count($rows) < $groupMin) {
-                return response()->json([
-                    'success' => false,
-                    'message' => "A group order of this service needs at least {$groupMin} people. You listed ".count($rows).'.',
-                    'errors' => ['roster' => ["Add at least {$groupMin} people."]],
-                ], 422);
-            }
-            $roster = [];
-            foreach ($rows as $i => $row) {
-                $who = 'Person '.($i + 1).' ('.trim($row['player_name']).')';
-                // Each person may have their own option; it is read from the service here, never trusted from the client,
-                // and when it says what it covers, that is what this person gets.
-                $rowPricing = $pricing;
-                if (! empty($row['pricing_id'])) {
-                    $rowPricing = $service->pricing->firstWhere('id', (int) $row['pricing_id']);
-                    if (! $rowPricing) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => "{$who}: that option is no longer offered. Pick another.",
-                            'errors' => ["roster.$i.pricing_id" => ['Pick another option.']],
-                        ], 422);
-                    }
+
+            if (! empty($validated['roster_import_id'])) {
+                $stagedImport = OrderRosterImport::where('store_id', $store->id)
+                    ->where('user_id', $request->user()->id)
+                    ->find((int) $validated['roster_import_id']);
+                if (! $stagedImport || $stagedImport->valid_rows < 1) {
+                    return response()->json(['success' => false, 'message' => 'Imported roster batch has no valid rows.', 'errors' => ['roster_import_id' => ['Upload and validate a roster first.']]], 422);
                 }
-                $rowCovers = $rowPricing && in_array($rowPricing->covers, ServicePricing::COVERS, true) ? $rowPricing->covers : null;
-                $rowArea = $rowCovers ?? ($areaLocked ? $area : (($row['measure_area'] ?? null) ?: $area));
-                $rowPricings[$i] = $rowPricing;
-                $top = trim((string) $row['size']);
-                $bottom = trim((string) ($row['bottom_size'] ?? ''));
-                if ($rowArea === 'both' && $bottom === '') {
+                if ($stagedImport->valid_rows < $groupMin) {
                     return response()->json([
                         'success' => false,
-                        'message' => "{$who} needs a bottom size too.",
-                        'errors' => ["roster.$i.bottom_size" => ['Choose the bottom size.']],
+                        'message' => "A group order of this service needs at least {$groupMin} people. Your import has {$stagedImport->valid_rows}.",
+                        'errors' => ['roster_import_id' => ["Add at least {$groupMin} people."]],
                     ], 422);
                 }
-                $custom = $top === JobOrder::CUSTOM_SIZE || $bottom === JobOrder::CUSTOM_SIZE;
-                $fit = $custom ? array_filter((array) ($row['fit_metrics'] ?? []), fn ($v) => $v !== null && $v !== '') : [];
-                // Inches go up to 80 and centimeters up to 200 (a point labelled "(cm)" was typed in cm).
-                foreach ($fit as $point => $value) {
-                    $own = strtolower(trim(preg_replace('/^[\d.\s]+/', '', (string) $value)));
-                    $inCm = $own === 'cm' || ($own === '' && ($validated['roster_unit'] ?? 'in') === 'cm');
-                    if ((float) $value <= 0 || (float) $value > ($inCm ? 200 : 80)) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => "{$who}: {$point} is {$value}, too big for ".($inCm ? 'centimeters (max 200).' : 'inches (max 80). Is it in cm?'),
-                            'errors' => ["roster.$i.fit_metrics" => ['Check this measurement.']],
-                        ], 422);
-                    }
-                }
-                if ($custom && $fit === []) {
+                $usingStructuredOrder = true;
+                $sizeBreakdown = $stagedImport->summary['size_breakdown'] ?? null;
+            } elseif (! empty($validated['recipients'])) {
+                if (count($validated['recipients']) < $groupMin) {
                     return response()->json([
                         'success' => false,
-                        'message' => "{$who} is Custom Fit: add their measurements.",
-                        'errors' => ["roster.$i.fit_metrics" => ['Add the measurements.']],
+                        'message' => "A group order of this service needs at least {$groupMin} people. You listed ".count($validated['recipients']).'.',
+                        'errors' => ['recipients' => ["Add at least {$groupMin} people."]],
                     ], 422);
                 }
-                // The service's list columns, in the keys the shop's team list already reads (Jersey Number → number,
-                // Position → position, Nickname → print_name); any other column keeps its own label.
-                $columns = [];
-                foreach ((array) ($row['extra'] ?? []) as $label => $value) {
-                    $value = trim((string) $value);
-                    if ($value === '') {
-                        continue;
-                    }
-                    $key = match (strtolower(trim((string) $label))) {
-                        'jersey number', 'number', 'jersey no.', 'jersey no' => 'number',
-                        'position', 'role', 'role / position' => 'position',
-                        'nickname', 'name on jersey', 'print name' => 'print_name',
-                        'cut' => 'cut',
-                        default => (string) $label,
-                    };
-                    $columns[$key] = $value;
+                $preparedNormalized = JobOrderRosterService::prepare(
+                    $service,
+                    $store,
+                    $request->user()->id,
+                    $validated,
+                    $pricing,
+                    'customer',
+                    true,
+                    true,
+                );
+                if ($preparedNormalized['error_message'] !== null) {
+                    return response()->json(['success' => false, 'message' => $preparedNormalized['error_message'], 'errors' => $preparedNormalized['errors']], 422);
                 }
-                $roster[] = array_filter([
-                    'player_name' => trim($row['player_name']),
-                    ...$columns,
-                    // The option this person ordered, by name, so the shop's list reads "Complete set" / "Blouse only".
-                    'option' => $rowPricing && $service->pricing->count() > 1 ? $rowPricing->label : null,
-                    // What one of this person's pieces is (a set = a top and a bottom); counts the garments to hand over.
-                    'sold_as' => $rowPricing && $service->pricing->count() > 1 ? $rowPricing->sold_as : null,
-                    'measure_area' => $rowArea,
-                    'size' => $top,
-                    'bottom_size' => $rowArea === 'both' ? $bottom : null,
-                    'fit_metrics' => $fit ?: null,
-                ], fn ($v) => $v !== null && $v !== '');
+                $usingStructuredOrder = true;
+                if ($preparedNormalized['legacy_roster'] !== []) {
+                    $roster = $preparedNormalized['legacy_roster'];
+                }
+            } else {
+                $rows = array_values($validated['roster'] ?? []);
+                if (count($rows) < $groupMin) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => "A group order of this service needs at least {$groupMin} people. You listed ".count($rows).'.',
+                        'errors' => ['roster' => ["Add at least {$groupMin} people."]],
+                    ], 422);
+                }
+                $roster = [];
+                foreach ($rows as $i => $row) {
+                    $who = 'Person '.($i + 1).' ('.trim($row['player_name']).')';
+                    $rowPricing = $pricing;
+                    if (! empty($row['pricing_id'])) {
+                        $rowPricing = $service->pricing->firstWhere('id', (int) $row['pricing_id']);
+                        if (! $rowPricing) {
+                            return response()->json([
+                                'success' => false,
+                                'message' => "{$who}: that option is no longer offered. Pick another.",
+                                'errors' => ["roster.$i.pricing_id" => ['Pick another option.']],
+                            ], 422);
+                        }
+                    }
+                    $rowCovers = $rowPricing && in_array($rowPricing->covers, ServicePricing::COVERS, true) ? $rowPricing->covers : null;
+                    $rowArea = $rowCovers ?? ($areaLocked ? $area : (($row['measure_area'] ?? $row['garment_part'] ?? null) ?: $area));
+                    $rowPricings[$i] = $rowPricing;
+                    $top = trim((string) $row['size']);
+                    $bottom = trim((string) ($row['bottom_size'] ?? ''));
+                    if ($rowArea === 'both' && $bottom === '') {
+                        return response()->json([
+                            'success' => false,
+                            'message' => "{$who} needs a bottom size too.",
+                            'errors' => ["roster.$i.bottom_size" => ['Choose the bottom size.']],
+                        ], 422);
+                    }
+                    $custom = $top === JobOrder::CUSTOM_SIZE || $bottom === JobOrder::CUSTOM_SIZE;
+                    $fit = $custom ? array_filter((array) ($row['fit_metrics'] ?? []), fn ($v) => $v !== null && $v !== '') : [];
+                    foreach ($fit as $point => $value) {
+                        $own = strtolower(trim(preg_replace('/^[\d.\s]+/', '', (string) $value)));
+                        $inCm = $own === 'cm' || ($own === '' && ($validated['roster_unit'] ?? 'in') === 'cm');
+                        if ((float) $value <= 0 || (float) $value > ($inCm ? 200 : 80)) {
+                            return response()->json([
+                                'success' => false,
+                                'message' => "{$who}: {$point} is {$value}, too big for ".($inCm ? 'centimeters (max 200).' : 'inches (max 80). Is it in cm?'),
+                                'errors' => ["roster.$i.fit_metrics" => ['Check this measurement.']],
+                            ], 422);
+                        }
+                    }
+                    if ($custom && empty($row['measurement_id']) && $fit === []) {
+                        return response()->json([
+                            'success' => false,
+                            'message' => "{$who} is Custom Fit: add their measurements.",
+                            'errors' => ["roster.$i.fit_metrics" => ['Add the measurements.']],
+                        ], 422);
+                    }
+                    $columns = [];
+                    foreach ((array) ($row['extra'] ?? []) as $label => $value) {
+                        $value = trim((string) $value);
+                        // Sewing only: printing details sent by an older screen are not kept.
+                        if ($value === '' || \App\Support\SewingOnly::isPrintingColumn((string) $label)) {
+                            continue;
+                        }
+                        $key = match (strtolower(trim((string) $label))) {
+                            'jersey number', 'number', 'jersey no.', 'jersey no' => 'number',
+                            'position', 'role', 'role / position' => 'position',
+                            'nickname', 'name on jersey', 'print name' => 'print_name',
+                            'cut' => 'cut',
+                            default => (string) $label,
+                        };
+                        $columns[$key] = $value;
+                    }
+                    $rowQty = max(1, (int) ($row['qty'] ?? $row['quantity'] ?? 1));
+                    $roster[] = array_filter([
+                        'player_name' => trim($row['player_name']),
+                        ...$columns,
+                        'option' => $rowPricing && $service->pricing->count() > 1 ? $rowPricing->label : null,
+                        'sold_as' => $rowPricing && $service->pricing->count() > 1 ? $rowPricing->sold_as : null,
+                        'pricing_id' => $rowPricing?->id,
+                        'qty' => $rowQty > 1 ? $rowQty : null,
+                        'cut' => $row['cut'] ?? ($columns['cut'] ?? null),
+                        'sizing_method' => $row['sizing_method'] ?? null,
+                        'measurement_id' => $row['measurement_id'] ?? null,
+                        'notes' => $row['notes'] ?? null,
+                        'measure_area' => $rowArea,
+                        'size' => $top,
+                        'bottom_size' => $rowArea === 'both' ? $bottom : null,
+                        'fit_metrics' => $fit ?: null,
+                    ], fn ($v) => $v !== null && $v !== '');
+                }
+                $sizeBreakdown = collect($roster)->filter(fn ($r) => ($r['measure_area'] ?? 'top') !== 'bottom')->countBy('size')->all()
+                    ?: collect($roster)->countBy('size')->all();
+                $bottoms = collect($roster)->filter(fn ($r) => in_array($r['measure_area'] ?? null, ['bottom', 'both'], true))
+                    ->map(fn ($r) => $r['measure_area'] === 'both' ? $r['bottom_size'] : $r['size']);
+                if ($bottoms->isNotEmpty() && collect($roster)->contains(fn ($r) => ($r['measure_area'] ?? null) !== 'bottom')) {
+                    $sizeBreakdownBottom = $bottoms->countBy()->all();
+                }
+
+                // Also normalize into job_order_recipients & job_order_items cleanly!
+                $preparedNormalized = JobOrderRosterService::prepare(
+                    $service,
+                    $store,
+                    $request->user()->id,
+                    [...$validated, 'roster' => $rows],
+                    $pricing,
+                    'customer',
+                    true,
+                    true,
+                );
+                if ($preparedNormalized['error_message'] !== null) {
+                    return response()->json(['success' => false, 'message' => $preparedNormalized['error_message'], 'errors' => $preparedNormalized['errors']], 422);
+                }
             }
-            // Tops are everyone but the bottom-only people; bottoms are the bottom-only and the full sets.
-            $sizeBreakdown = collect($roster)->filter(fn ($r) => ($r['measure_area'] ?? 'top') !== 'bottom')->countBy('size')->all()
-                ?: collect($roster)->countBy('size')->all();
-            $bottoms = collect($roster)->filter(fn ($r) => in_array($r['measure_area'] ?? null, ['bottom', 'both'], true))
-                ->map(fn ($r) => $r['measure_area'] === 'both' ? $r['bottom_size'] : $r['size']);
-            if ($bottoms->isNotEmpty() && collect($roster)->contains(fn ($r) => ($r['measure_area'] ?? null) !== 'bottom')) {
-                $sizeBreakdownBottom = $bottoms->countBy()->all();
+        } elseif (! empty($validated['items'])) {
+            $preparedNormalized = JobOrderRosterService::prepare(
+                $service,
+                $store,
+                $request->user()->id,
+                $validated,
+                $pricing,
+                'customer',
+                true,
+                true,
+            );
+            if ($preparedNormalized['error_message'] !== null) {
+                return response()->json(['success' => false, 'message' => $preparedNormalized['error_message'], 'errors' => $preparedNormalized['errors']], 422);
             }
+            $usingStructuredOrder = true;
         }
 
         // Sizing, in order: (1) a service that needs no body measurements asks nothing about sizing, whatever was sent;
@@ -606,25 +815,29 @@ class JobOrderController extends Controller
         // standard size needs both sizes. Payment never depends on any of this: it follows the service's own payment rules.
         // A service with a size chart (jerseys, uniforms) always asks for a size, even when it takes no body
         // measurements; then only chart sizes count, never typed body numbers.
-        $bodyMeasured = OrderRequirements::resolve($store, [$service])['measurement_requirement'] !== 'none';
+        // A service whose shop saved its Measurements setting follows that setting (body measurements = it takes the
+        // customer's own measurements); one not set up yet follows its older measurement requirement.
+        $bodyMeasured = $configured
+            ? $measureConfig['profile'] !== 'none' && in_array('custom', (array) $measureConfig['sizing'], true)
+            : OrderRequirements::resolve($store, [$service])['measurement_requirement'] !== 'none';
         $hasChart = ! empty($service->size_chart_rows) || ! empty($service->size_chart_image_url);
         $needsSizing = $bodyMeasured || $hasChart;
         if (! $bodyMeasured) {
             $measurements = null;
         }
-        if ($needsSizing && ! $bodyMeasured && $roster === null && empty($validated['size'])) {
+        if ($needsSizing && ! $bodyMeasured && $roster === null && ! $usingStructuredOrder && empty($validated['size'])) {
             return response()->json([
                 'success' => false,
                 'message' => 'Choose a size from the size chart.',
                 'errors' => ['size' => ['Choose a size.']],
             ], 422);
         }
-        if (! $needsSizing) {
+        if (! $needsSizing && ! $usingStructuredOrder) {
             $area = null;
             $measurements = null;
             $validated['size'] = $validated['size_bottom'] = null;
             $sizeBreakdownBottom = null;
-        } else {
+        } elseif (! $usingStructuredOrder) {
             if (! $area) {
                 return response()->json([
                     'success' => false,
@@ -645,11 +858,53 @@ class JobOrderController extends Controller
             ? (trim(($validated['size'] ?? '').' / '.($validated['size_bottom'] ?? ''), ' /') ?: null)
             : ($validated['size'] ?? null));
 
-        $quantity = $roster !== null ? count($roster) : (int) $validated['quantity'];
-        if ($quantity > 500) {
-            return response()->json(['success' => false, 'message' => 'Online orders are capped at 500 pieces. Message the shop for larger batches.'], 422);
+        if ($stagedImport) {
+            $quantity = max(1, (int) ($stagedImport->summary['ordered_quantity'] ?? $stagedImport->valid_rows));
+        } elseif ($preparedNormalized && $preparedNormalized['items'] !== []) {
+            $quantity = max(1, array_sum(array_column($preparedNormalized['items'], 'quantity')));
+        } elseif ($roster !== null) {
+            $quantity = JobOrder::rosterPieces($roster);
+        } else {
+            $quantity = max(1, (int) ($validated['quantity'] ?? 1));
         }
-        // (The group minimum is checked with the roster above; an order for one person has no minimum.)
+        if ($quantity > 5000) {
+            return response()->json(['success' => false, 'message' => 'Online orders are capped at 5,000 units per batch. Message the shop to split larger runs.'], 422);
+        }
+        if ($validated['order_mode'] === 'individual' && ! $package && (int) $service->min_order_qty > 1) {
+            $individualPieces = 0;
+            $items = (array) ($preparedNormalized['items'] ?? $validated['items'] ?? []);
+            if ($items !== []) {
+                foreach ($items as $line) {
+                    $linePricingId = $line['service_pricing_id'] ?? $line['pricing_id'] ?? null;
+                    $lineOption = $pricing;
+                    if (! empty($linePricingId)) {
+                        $lineOption = $service->pricing->firstWhere('id', (int) $linePricingId);
+                        if (! $lineOption) {
+                            return response()->json(['success' => false, 'message' => 'That option is no longer offered. Please pick another.'], 422);
+                        }
+                    }
+                    if (! $lineOption && $service->pricing->count() > 1) {
+                        return response()->json(['success' => false, 'message' => 'Please choose an option for every item in this order.'], 422);
+                    }
+                    $piecesPerUnit = $lineOption?->sold_as === 'set' ? 2 : 1;
+                    $individualPieces += max(1, (int) ($line['quantity'] ?? 1)) * $piecesPerUnit;
+                }
+            } else {
+                $piecesPerUnit = $pricing?->sold_as === 'set' ? 2 : 1;
+                $individualPieces = $quantity * $piecesPerUnit;
+            }
+
+            $minimum = (int) $service->min_order_qty;
+            if ($individualPieces < $minimum) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'below_minimum',
+                    'minimum' => $minimum,
+                    'quantity' => $individualPieces,
+                    'message' => "This service requires a minimum order of {$minimum} pieces. This order has {$individualPieces}.",
+                ], 422);
+            }
+        }
 
         // Required service questions must be answered, and only known questions are kept.
         // Keyed by the question's label, same as booking answers (the job form pre-fills from them).
@@ -722,26 +977,62 @@ class JobOrderController extends Controller
                 default => $unit,
             };
         };
-        // The bill as lines: one line for one person; for a group, one line per option with the people on it. Each person
-        // is charged by their own option, never one price for everyone.
+        // The bill as lines: summed across structured items/imports/roster when present, else one line for one person.
         $priceLines = [];
-        if ($roster !== null) {
+        if ($stagedImport) {
+            $servicePricings = $service->pricing->keyBy('id');
+            foreach ((array) ($stagedImport->staged_rows ?? []) as $sRec) {
+                foreach ((array) ($sRec['items'] ?? []) as $sItem) {
+                    $p = ! empty($sItem['pricing_id']) ? $servicePricings->get((int) $sItem['pricing_id']) : $pricing;
+                    $unit = $unitOf($p);
+                    $label = $p?->label ?? ($sItem['option_label'] ?: $service->name);
+                    $key = $label.'|'.$unit;
+                    $priceLines[$key] ??= ['label' => $label, 'unit' => $unit, 'qty' => 0];
+                    $priceLines[$key]['qty'] += max(1, (int) ($sItem['quantity'] ?? 1));
+                }
+            }
+            $priceLines = array_values($priceLines);
+        } elseif ($preparedNormalized && $preparedNormalized['items'] !== []) {
+            $servicePricings = $service->pricing->keyBy('id');
+            foreach ($preparedNormalized['items'] as $nItem) {
+                $p = ! empty($nItem['service_pricing_id']) ? $servicePricings->get((int) $nItem['service_pricing_id']) : $pricing;
+                $unit = $unitOf($p);
+                $label = $p?->label ?? ($nItem['option_label'] ?: $service->name);
+                $key = $label.'|'.$unit;
+                $priceLines[$key] ??= ['label' => $label, 'unit' => $unit, 'qty' => 0];
+                $priceLines[$key]['qty'] += max(1, (int) ($nItem['quantity'] ?? 1));
+            }
+            $priceLines = array_values($priceLines);
+        } elseif ($roster !== null) {
             foreach (array_keys($roster) as $i) {
                 $p = $rowPricings[$i] ?? $pricing;
                 $unit = $unitOf($p);
                 $label = $p?->label ?? $service->name;
                 $key = $label.'|'.$unit;
                 $priceLines[$key] ??= ['label' => $label, 'unit' => $unit, 'qty' => 0];
-                $priceLines[$key]['qty']++;
+                $priceLines[$key]['qty'] += max(1, (int) ($roster[$i]['qty'] ?? 1));
             }
             $priceLines = array_values($priceLines);
         } else {
             $priceLines = [['label' => $pricing?->label ?? $service->name, 'unit' => $unitOf($pricing), 'qty' => $quantity]];
         }
+        // Add-ons the customer ticked, from the service's own list (a name not on the list is refused), each charged per piece.
+        $addOns = [];
+        if (! $package && ! empty($validated['add_ons'])) {
+            $offered = collect((array) ($service->add_ons ?? []))->keyBy('label');
+            foreach (array_unique($validated['add_ons']) as $label) {
+                $offer = $offered->get($label);
+                if (! $offer) {
+                    return response()->json(['success' => false, 'message' => "\"{$label}\" is no longer offered. Untick it and try again.", 'errors' => ['add_ons' => ['That add-on is no longer offered.']]], 422);
+                }
+                $addOns[] = ['label' => $offer['label'], 'amount' => round((float) $offer['amount'], 2)];
+            }
+        }
+
         if ($package) {
             // A combo package is one set at its bundle price (or what its services add up to when the shop left it
             // blank); its services' own options, a design's price and the own-fabric deduction don't apply.
-            $bundle = (float) ($package->bundle_price ?? $package->services->sum(fn ($s) => (float) $s->effectivePrice()));
+            $bundle = $package->effectiveBundlePrice();
             $priceLines = [['label' => $package->name, 'unit' => $bundle, 'qty' => $quantity]];
         }
         // A line with no price (a quoted design, an option priced at quotation) leaves the whole order for the shop to price.
@@ -750,6 +1041,9 @@ class JobOrderController extends Controller
         $fabricOff = ! $package && $validated['material_source'] === 'customer_supplied' ? (float) ($service->own_fabric_deduction ?? 0) : 0.0;
         $fabricDeduction = $quotedLine ? 0.0 : round(array_sum(array_map(fn ($l) => min($fabricOff, $l['unit']) * $l['qty'], $priceLines)), 2);
         $subtotal = $quotedLine ? 0.0 : round(array_sum(array_map(fn ($l) => $l['unit'] * $l['qty'], $priceLines)) - $fabricDeduction, 2);
+        // Add-ons are charged for every piece (Lining +₱200 on 3 pieces = ₱600); with no price yet the shop quotes them too.
+        $addOnTotal = $quotedLine ? 0.0 : round(array_sum(array_column($addOns, 'amount')) * $quantity, 2);
+        $subtotal = round($subtotal + $addOnTotal, 2);
         $units = array_values(array_unique(array_map(fn ($l) => $l['unit'], $priceLines)));
         $unitPrice = count($units) === 1 ? $units[0] : null;
         // Rush: the shop's rush percentage of the price, added to the total now, so the customer sees the same number
@@ -765,14 +1059,15 @@ class JobOrderController extends Controller
         $sheets = $validated['measurement_sheets'] ?? [];
         $customOrderData = array_filter([
             ...$answers,
-            'contact_phone' => trim($validated['contact_phone']),
+            'contact_phone' => \App\Support\PhoneNumber::normalize($validated['contact_phone']),
             'individual_measurements' => $measurements,
             'size_breakdown' => $sizeBreakdown,
             'measurement_sheets' => $sheets ?: null,
-            'team_name' => $roster !== null ? (trim((string) ($validated['team_name'] ?? '')) ?: null) : null,
-            'team_roster' => $roster,
-            'people_count' => $roster !== null ? count($roster) : null,
-            'roster_unit' => $roster !== null ? ($validated['roster_unit'] ?? 'in') : null,
+            'team_name' => ($roster !== null || $stagedImport !== null || ! empty($validated['recipients'])) ? (trim((string) ($validated['team_name'] ?? '')) ?: null) : null,
+            'team_roster' => ($roster !== null && count($roster) <= 100) ? $roster : null,
+            'people_count' => $stagedImport ? $stagedImport->valid_rows : ($roster !== null ? count($roster) : (! empty($validated['recipients']) ? count($validated['recipients']) : null)),
+            'roster_unit' => ($roster !== null || $stagedImport !== null || ! empty($validated['recipients'])) ? ($validated['roster_unit'] ?? 'in') : null,
+            'order_mode' => $validated['order_mode'],
             'wearer_name' => $roster !== null ? null : (trim((string) ($validated['wearer_name'] ?? '')) ?: null),
             ...$optionSnapshot,
             'standard_size' => $standardSize,
@@ -784,11 +1079,17 @@ class JobOrderController extends Controller
             // One price for everyone (the walk-in form and the quotation read it), or the lines when people differ.
             'item_rate' => $unitPrice !== null ? (string) $unitPrice : null,
             'price_lines' => count($priceLines) > 1 ? $priceLines : null,
-            'payment_term' => $validated['payment_term'],
             'payment_method_preference' => $validated['payment_method'] ?? null,
             'cut' => $roster === null ? ($validated['cut'] ?? null) : null,
             'measurement_source' => $roster === null ? ($validated['measurement_source'] ?? null) : null,
             'rush_requested' => $rush ? 'Yes' : null,
+            // A copy of what the service asked when this order was placed: editing the service later never changes it.
+            'measurement_config' => $configured && $measureConfig['profile'] !== 'none' ? $measureConfig : null,
+            'sleeve_style' => ! empty($validated['sleeve_style']) ? \App\Support\MeasurementTemplates::sleeveLabel($validated['sleeve_style']) : null,
+            // Readable for the job card and the ticket; add_on_items keeps the exact list and prices.
+            'add_ons' => $addOns ? implode(', ', array_map(fn ($a) => $a['label'].' (+₱'.number_format($a['amount'], 2).' each)', $addOns)) : null,
+            'add_on_items' => $addOns ?: null,
+            'add_ons_total' => $addOns ? $addOnTotal : null,
             'needed_by' => ! empty($validated['needed_by']) ? \Carbon\Carbon::parse($validated['needed_by'])->toDateString() : null,
         ], fn ($v) => $v !== null && $v !== '');
 
@@ -796,10 +1097,13 @@ class JobOrderController extends Controller
         // the receipt; the shop verifies it like any other GCash payment. A combo uses its own requirements, a design its
         // own then its service's, else the shop's (the same chain JobOrder::booted snapshots). An order with no price yet
         // (a quoted design or option) asks for nothing now: the customer pays from My Orders once the shop prices it.
-        $requirements = OrderRequirements::resolve($store, $package ? [$package] : [$design, $service]);
-        $amountDue = $totalAmount <= 0 ? 0.0 : ($validated['payment_term'] === 'full' || $requirements['payment_policy'] === 'full'
+        // The shop decides what is paid now, per service and design (full or a 50% deposit; a rush order by its own rule).
+        $requirements = OrderRequirements::forOrder($store, $package ? [$package] : [$design, $service], (bool) $rush);
+        $amountDue = $totalAmount <= 0 ? 0.0 : ($requirements['payment_policy'] === 'full'
             ? $totalAmount
             : round($totalAmount * OrderRequirements::depositFraction($requirements['payment_policy'], $requirements['payment_policy_percent']), 2));
+        // Which rule was paid under, for the screens that read it (full or the deposit).
+        $customOrderData['payment_term'] = $requirements['payment_policy'] === 'full' ? 'full' : 'downpayment';
 
         $gcashAccounts = PaymentMethod::where('store_id', $store->id)
             ->where('is_active', true)
@@ -807,15 +1111,15 @@ class JobOrderController extends Controller
             ->where(fn ($q) => $q->whereNull('store_branch_id')->when($branch, fn ($qq) => $qq->orWhere('store_branch_id', $branch->id)));
 
         $gcash = null;
+        if (! (clone $gcashAccounts)->exists()) {
+            return response()->json([
+                'success' => false,
+                'message' => "You can't place this order yet. This shop hasn't set up a GCash account for payments.",
+                'errors' => ['payment_method_id' => ['This shop has no GCash account yet.']],
+            ], 422);
+        }
+
         if ($amountDue > 0) {
-            // Payment is due up front but the shop has no GCash account to pay to: the order can't be placed yet.
-            if (! (clone $gcashAccounts)->exists()) {
-                return response()->json([
-                    'success' => false,
-                    'message' => "You can't place this order yet. This shop hasn't set up a GCash account for payments.",
-                    'errors' => ['payment_method_id' => ['This shop has no GCash account yet.']],
-                ], 422);
-            }
             $gcash = ! empty($validated['payment_method_id'])
                 ? (clone $gcashAccounts)->where('id', $validated['payment_method_id'])->first()
                 : null;
@@ -836,8 +1140,14 @@ class JobOrderController extends Controller
         }
 
         $orderNumber = $this->generateOrderNumber($store);
-        $jobOrder = DB::transaction(function () use ($store, $orderNumber, $branch, $customerId, $service, $package, $measurementId, $quantity, $validated, $totalAmount, $sheets, $customOrderData, $rush, $rushFee, $design, $gcash, $amountDue, $request) {
+        $jobOrder = DB::transaction(function () use ($store, $orderNumber, $branch, $customerId, $service, $package, $measurementId, $quantity, $validated, $totalAmount, $sheets, $customOrderData, $rush, $rushFee, $design, $gcash, $amountDue, $request, $requirements) {
             $jobOrder = $store->jobOrders()->create([
+            // A rush order paid under the service's (or design's) own rush rule keeps that rule, so its deposit check
+            // agrees with what was paid. Otherwise the order snapshots the usual rule itself (JobOrder::booted).
+            ...($rush && $requirements['rush_payment_policy'] !== null ? [
+                'payment_policy' => $requirements['payment_policy'],
+                'payment_policy_percent' => $requirements['payment_policy_percent'],
+            ] : []),
             'order_number' => $orderNumber,
             'tracking_code' => $this->generateTrackingCode($store, $orderNumber),
             'intake_channel' => 'online',
@@ -896,7 +1206,12 @@ class JobOrderController extends Controller
         // The customer typed these measurements themselves — the profile they become is marked
         // theirs. An explicitly linked saved profile is kept as-is, never re-versioned behind
         // the customer's back.
-        if ($roster !== null) {
+        if ($stagedImport) {
+            RosterImportService::commitToOrder($stagedImport, $jobOrder, true);
+        } elseif ($preparedNormalized && $preparedNormalized['items'] !== []) {
+            JobOrderRosterService::persist($jobOrder, $store, $service, $preparedNormalized, true);
+            $jobOrder->refresh();
+        } elseif ($roster !== null) {
             // Each Custom Fit person's measurements become their own profile on the customer's account.
             JobMeasurementSync::syncRoster($store, $jobOrder, 'customer');
         } elseif (! $measurementId) {
@@ -966,13 +1281,28 @@ class JobOrderController extends Controller
             ? \App\Models\ServicePackage::where('store_id', $store->id)->where('is_active', true)->find((int) $request->input('service_package_id'))
             : null;
 
-        $requirements = OrderRequirements::forCustomer($store, [$package ?? $service], $request->user()->id);
+        // A design of this service pays by its own rule first (design → service → shop), the same as the order itself.
+        $design = ! $package && $request->filled('catalog_item_id')
+            ? $store->catalogItems()->where('service_id', $service->id)->find((int) $request->input('catalog_item_id'))
+            : null;
+        $requirements = OrderRequirements::forOrder($store, $package ? [$package] : [$design, $service], false);
+        $rushRequirements = OrderRequirements::forOrder($store, $package ? [$package] : [$design, $service], true);
+        // The share paid when ordering, worked out exactly like customerServiceOrder() works out the amount due, so the
+        // order form shows the same percent the server will ask for (e.g. 70% for a gown, 100% for full payment).
+        $percentDue = fn (array $r): int => $r['payment_policy'] === 'full'
+            ? 100
+            : (int) round(OrderRequirements::depositFraction($r['payment_policy'], $r['payment_policy_percent']) * 100);
 
         return response()->json([
             'success' => true,
             'data' => [
                 'payment_policy' => $requirements['payment_policy'],
                 'payment_policy_percent' => $requirements['payment_policy_percent'],
+                // What is paid now, in percent of the total: a usual order, and a rush order (its own rule when set).
+                'deposit_percent' => $percentDue($requirements),
+                'rush_deposit_percent' => $percentDue($rushRequirements),
+                // A rush order's own rule (full or deposit); null = the same as the usual one.
+                'rush_payment_policy' => $requirements['rush_payment_policy'],
                 // What rush adds for this customer (half for a repeat customer); 0 when the shop takes no rush orders.
                 // The service's own rush rule when it has one (no rush, or its own fee), else the shop's.
                 'rush_available' => \App\Support\RushFee::available($store, $service),
@@ -1013,6 +1343,11 @@ class JobOrderController extends Controller
 
         if ($branchId) {
             $query->where('store_branch_id', $branchId);
+        }
+
+        // Plain staff only see the orders assigned to them (team lead's rule); the owner or a branch manager assigns.
+        if (! $user->hasRole('store_owner') && ! $user->hasRole('branch_manager') && $user->hasRole('staff')) {
+            $query->assignedTo($user->id);
         }
 
         if ($request->has('status')) {
@@ -1138,8 +1473,11 @@ class JobOrderController extends Controller
     public function store(StoreJobOrderRequest $request, Store $store): JsonResponse
     {
         $validated = $request->validated();
-        // The extra services are made after the main order (see below); they are not columns of it.
-        unset($validated['extra_services']);
+        // Extract non-column payloads before mass assignment cleanly.
+        $walkInItems = $validated['items'] ?? null;
+        $walkInRecipients = $validated['recipients'] ?? null;
+        $walkInImportId = $validated['roster_import_id'] ?? null;
+        unset($validated['extra_services'], $validated['items'], $validated['recipients'], $validated['roster_import_id'], $validated['confirm_below_minimum']);
         // Set explicitly rather than relying on the DB column default — an
         // Eloquent model just-created from an array without this key never
         // gets it back until the row is re-fetched, so the create response
@@ -1195,13 +1533,18 @@ class JobOrderController extends Controller
             // here would wrongly reject a perfectly valid size-breakdown
             // order against this service's minimum.
             $roster = $validated['custom_order_data']['team_roster'] ?? null;
-            $people = is_array($roster) ? count($roster) : 0;
+            $people = is_array($roster) ? count($roster) : (is_array($walkInRecipients) ? count($walkInRecipients) : 0);
             // From now on a group order counts its people (tracker); the marker keeps older orders as they were.
             if ($people > 0) {
                 $validated['custom_order_data']['people_count'] = $people;
             }
             // The usual minimum is in pieces, not wearers: 5 people with 2 polos each is 10 pieces.
-            $bulkQty = $people > 0 ? JobOrder::rosterPieces($roster) : (int) ($validated['custom_order_data']['total_quantity'] ?? 0);
+            $walkInRecQty = is_array($walkInRecipients)
+                ? collect($walkInRecipients)->sum(fn ($r) => is_array($r['items'] ?? null) ? collect($r['items'])->sum(fn ($it) => max(1, (int) ($it['quantity'] ?? 1))) : max(1, (int) ($r['quantity'] ?? 1)))
+                : (is_array($walkInItems) ? collect($walkInItems)->sum(fn ($it) => max(1, (int) ($it['quantity'] ?? 1))) : 0);
+            $bulkQty = is_array($roster) && count($roster) > 0
+                ? JobOrder::rosterPieces($roster)
+                : ($walkInRecQty > 0 ? (int) $walkInRecQty : (int) ($validated['custom_order_data']['total_quantity'] ?? 0));
 
             // `quantity` (several identical pieces for one person) is a
             // different concept from a bulk order's roster (different
@@ -1446,11 +1789,38 @@ class JobOrderController extends Controller
 
         // Auto-record the order's measurements (custom_order_data) as a versioned
         // measurement profile for the customer and link the job to it.
-        // Shop-entered data keeps the default 'store_owner' source; a future
-        // customer-self-service endpoint would pass 'customer' explicitly.
         JobMeasurementSync::syncForJob($store, $jobOrder);
         // A team order's Custom Fit wearers each get their own profile, linked from their row.
         JobMeasurementSync::syncRoster($store, $jobOrder);
+
+        if ($walkInImportId) {
+            $import = OrderRosterImport::where('store_id', $store->id)->find((int) $walkInImportId);
+            if ($import && $import->valid_rows > 0) {
+                RosterImportService::commitToOrder($import, $jobOrder, true);
+                $jobOrder->refresh();
+            }
+        } elseif (! empty($walkInItems) || ! empty($walkInRecipients) || ! empty($validated['custom_order_data']['team_roster'])) {
+            $normInput = [
+                'items' => $walkInItems,
+                'recipients' => $walkInRecipients,
+                'team_roster' => empty($walkInRecipients) ? ($jobOrder->custom_order_data['team_roster'] ?? null) : null,
+                'roster_unit' => $validated['custom_order_data']['roster_unit'] ?? ($store->default_measurement_unit ?: 'in'),
+            ];
+            $normPrepared = JobOrderRosterService::prepare(
+                $service,
+                $store,
+                $jobOrder->customer_id,
+                $normInput,
+                $option ?? null,
+                'store_owner',
+                true,
+                false,
+            );
+            if ($normPrepared['error_message'] === null && ($normPrepared['items'] !== [] || $normPrepared['recipients'] !== [])) {
+                JobOrderRosterService::persist($jobOrder, $store, $service, $normPrepared, true);
+                $jobOrder->refresh();
+            }
+        }
 
         // The customer is listed in the shop's Client Book.
         if ($jobOrder->customer_id) {
@@ -1530,6 +1900,11 @@ class JobOrderController extends Controller
             return $denied;
         }
 
+        // Plain staff open only the orders assigned to them (team lead's rule).
+        if (! $jobOrder->staffMayWorkOn($request->user())) {
+            return response()->json(['success' => false, 'message' => 'You can only open job orders assigned to you.'], 403);
+        }
+
         $jobOrder->load(['customer', 'service', 'assignedStaff', 'assignedTo:id,name,email', 'measurement', 'staffStages', 'payments.recordedBy:id,name', 'catalogItem:id,name,fabric_image_url,service_id,price,pricing_mode,extra_charge', 'catalogItem.images', 'branch:id,name']);
         // The order this one follows up, and the follow-ups made from it (a free fix is flagged for the label).
         $jobOrder->load(['followUpOf:id,order_number', 'followUps:id,order_number,status,follow_up_of_id,custom_order_data']);
@@ -1574,6 +1949,13 @@ class JobOrderController extends Controller
         $seesMoney = $request->user()->hasRole('store_owner') || $request->user()->hasRole('branch_manager');
         $jobOrder->setAttribute('batch', \App\Support\OrderBatches::summary($jobOrder, $seesMoney));
         $jobOrder->setAttribute('can_split', $seesMoney && \App\Support\OrderBatches::canSplit($jobOrder));
+        if ($jobOrder->uses_normalized_items) {
+            $itemsQuery = $jobOrder->orderItems()->with('recipient:id,name,cut')->limit(25);
+            if (! $seesMoney) {
+                $itemsQuery->select(['id', 'job_order_id', 'recipient_id', 'service_id', 'service_pricing_id', 'measurement_id', 'garment_part', 'option_label', 'sold_as', 'garments_per_unit', 'cut', 'sizing_method', 'standard_size', 'standard_size_bottom', 'quantity', 'garment_count', 'measurement_snapshot', 'sleeve_style', 'notes', 'completed_qty', 'sort_order']);
+            }
+            $jobOrder->setAttribute('items_preview', $itemsQuery->get());
+        }
         $jobOrder->seenBy($request->user());
 
         return response()->json([
@@ -1590,6 +1972,11 @@ class JobOrderController extends Controller
 
         if ($denied = $this->branchAccessDenied($request, $jobOrder)) {
             return $denied;
+        }
+
+        // Plain staff update only the orders assigned to them (team lead's rule).
+        if (! $jobOrder->staffMayWorkOn($request->user())) {
+            return response()->json(['success' => false, 'message' => 'You can only update job orders assigned to you.'], 403);
         }
 
         $validated = $request->validated();
@@ -2099,12 +2486,16 @@ class JobOrderController extends Controller
         }
 
         $isCash = $paymentMethod === 'cash';
+        // Recorded here by the owner or a branch manager (this route is theirs only), the person who would verify it:
+        // cash is in the till, and a GCash payment comes with its receipt they are looking at. So it counts at once,
+        // with nothing left to verify (2026-12-01; a customer's own "send payment" still waits for the shop's check).
+        $applyNow = true;
 
         try {
             // Lock the row for the duration of the transaction so two payments
             // submitted at nearly the same time (e.g. two staff on the same job)
             // can't both read the same starting balance and overpay/double-count.
-            DB::transaction(function () use ($jobOrder, $paymentAmount, $paymentMethod, $isCash, $validated, $request) {
+            DB::transaction(function () use ($jobOrder, $paymentAmount, $paymentMethod, $applyNow, $validated, $request) {
                 $locked = JobOrder::where('id', $jobOrder->id)->lockForUpdate()->firstOrFail();
 
                 // GCash/Maya payments still waiting for verification count against
@@ -2128,7 +2519,7 @@ class JobOrderController extends Controller
                 // was uploaded, not that the money actually landed, so those
                 // stay unapplied (balance untouched) until an owner/branch
                 // manager calls verifyPayment() below.
-                if ($isCash) {
+                if ($applyNow) {
                     $currentBalance = (float) $locked->balance;
                     $newBalance = round($currentBalance - $paymentAmount, 2);
                     $locked->update([
@@ -2147,8 +2538,8 @@ class JobOrderController extends Controller
                     'recorded_by' => $request->user()->id,
                     'notes' => $validated['notes'] ?? null,
                     'receipt_path' => $validated['receipt_path'] ?? null,
-                    'verified_at' => $isCash ? now() : null,
-                    'verified_by' => $isCash ? $request->user()->id : null,
+                    'verified_at' => $applyNow ? now() : null,
+                    'verified_by' => $applyNow ? $request->user()->id : null,
                 ]);
             });
         } catch (\RuntimeException $e) {
@@ -2160,17 +2551,16 @@ class JobOrderController extends Controller
         // makes that explicit instead of reading like a done deal.
         $storeOwner = $store->owner;
         if ($storeOwner) {
-            $storeOwner->notify(new PaymentReceivedNotification($jobOrder, $paymentAmount, ! $isCash));
+            $storeOwner->notify(new PaymentReceivedNotification($jobOrder, $paymentAmount, ! $applyNow));
         }
-        // The customer's own order changed too: a cash payment at the counter counts at once, so tell them. A GCash/Maya
-        // one logged here waits for verification and is announced when it is approved (verifyPayment()).
-        if ($isCash && $jobOrder->customer) {
+        // The customer's own order changed too: the payment counts at once, so tell them.
+        if ($applyNow && $jobOrder->customer) {
             $jobOrder->customer->notify(new CustomerPaymentConfirmedNotification($jobOrder->fresh('store'), (float) $paymentAmount, true));
         }
 
         return response()->json([
             'success' => true,
-            'message' => $isCash ? 'Payment logged successfully' : 'Payment submitted — pending verification before it applies to the balance.',
+            'message' => $isCash ? 'Cash payment saved.' : 'GCash payment saved.',
             'warning' => $duplicateReferenceWarning,
             'data' => $jobOrder->fresh(['customer', 'service', 'assignedStaff', 'payments.recordedBy:id,name', 'payments.verifiedBy:id,name', 'staffStages']),
         ]);

@@ -1122,7 +1122,7 @@ class JobOrderTest extends TestCase
         // is reserved for provably customer-provided measurements.
         $this->assertSame('store_owner', $profile->source);
         // The unit it was typed in travels with the profile: 96 cm must never be read back as 96 inches.
-        $this->assertSame(['chest' => '96', 'waist' => '80', '_unit' => 'cm'], $profile->metrics);
+        $this->assertSame(['chest' => '96', 'waist' => '80', 'unit' => 'cm'], $profile->metrics);
         $this->assertSame(['https://example.com/sheet-1.jpg'], $profile->photo_urls);
         $this->assertNull($profile->superseded_at);
     }
@@ -1157,7 +1157,7 @@ class JobOrderTest extends TestCase
 
         $secondVersion = Measurement::find($jobOrder->measurement_id);
         $this->assertSame(2, $secondVersion->version);
-        $this->assertSame(['chest' => '100', 'waist' => '84'], $secondVersion->metrics);
+        $this->assertSame(['chest' => '100', 'waist' => '84', 'unit' => 'in'], $secondVersion->metrics, 'The unit travels with the profile (team lead\'s measurement keys)');
         $this->assertSame('store_owner', $secondVersion->source);
 
         $firstVersion->refresh();
@@ -1229,6 +1229,6 @@ class JobOrderTest extends TestCase
         $this->assertSame('Bespoke Suit Profile', $profile->profile_name);
         $this->assertSame(1, $profile->version);
         $this->assertSame('store_owner', $profile->source);
-        $this->assertSame(['hem' => '90'], $profile->metrics);
+        $this->assertSame(['hem' => '90', 'unit' => 'in'], $profile->metrics);
     }
 }

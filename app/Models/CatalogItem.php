@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Support\CanonicalTaxonomy;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 
 class CatalogItem extends Model
 {
@@ -23,8 +24,10 @@ class CatalogItem extends Model
         'size_chart_image_url', 'size_chart_columns', 'size_chart_rows',
         'measurement_guide',
         'features', 'care_instructions', 'garment_type', 'listing_type', 'external_gallery_url',
+        // The team lead's catalog form (Department → Subcategory → Structure → Garment type) saves these again.
+        'department', 'subcategory', 'garment_structure',
         'is_active',
-        'measurement_requirement', 'fitting_requirement', 'payment_policy', 'payment_policy_percent',
+        'measurement_requirement', 'fitting_requirement', 'payment_policy', 'payment_policy_percent', 'rush_payment_policy',
         // Server-resolved from garment_type in CatalogController, never client input.
         'custom_apparel_type_id',
     ];
@@ -40,9 +43,15 @@ class CatalogItem extends Model
         'is_active' => 'boolean',
     ];
 
-    // Men / Women / Kids, subcategory and top/bottom (2026-10-14) stay in the table, unused and never shown.
+    // Department / subcategory / structure are read and written again (2026-11-29): the dashboard's catalog form
+    // (the team lead's CatalogCategoryFields) picks them, and hiding them made every saved choice come back empty.
     // Design add-ons were removed (2026-11-26, to match Bongo's system): the old add_ons column is never read or shown.
-    protected $hidden = ['department', 'subcategory', 'garment_structure', 'add_ons'];
+    protected $hidden = ['add_ons'];
+
+    /** The team lead's catalog form choices (his CanonicalTaxonomy::DEPARTMENTS / GARMENT_STRUCTURES). */
+    public const FORM_DEPARTMENTS = ['men', 'women', 'children'];
+
+    public const FORM_GARMENT_STRUCTURES = ['top_wear', 'bottom_wear', 'sets', 'one_piece', 'other'];
 
     protected $appends = ['category', 'apparel_review'];
 
@@ -123,6 +132,11 @@ class CatalogItem extends Model
     public function images()
     {
         return $this->hasMany(CatalogImage::class);
+    }
+
+    public function sizingResources(): BelongsToMany
+    {
+        return $this->belongsToMany(SizingResource::class)->orderBy('name');
     }
 
     public function recommendations()

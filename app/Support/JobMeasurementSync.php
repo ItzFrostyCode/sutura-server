@@ -32,6 +32,23 @@ class JobMeasurementSync
      */
     public static function syncForJob(Store $store, JobOrder $jobOrder, string $source = 'store_owner'): ?Measurement
     {
+        $profile = self::syncGarmentProfile($store, $jobOrder, $source);
+        // The body numbers also go to the person's one "Body measurements" profile, so the next garment can start from them.
+        if ($profile && $jobOrder->customer_id) {
+            $data = $jobOrder->custom_order_data ?? [];
+            $individual = is_array($data['individual_measurements'] ?? null) ? $data['individual_measurements'] : [];
+            self::updateBodyProfile(
+                $store, (int) $jobOrder->customer_id, trim((string) ($data['wearer_name'] ?? '')), $individual,
+                ($individual['unit'] ?? null) === 'cm' ? 'cm' : 'in', $source, 'Updated from Job Order '.$jobOrder->order_number,
+            );
+        }
+
+        return $profile;
+    }
+
+    /** The garment's own profile ("{Garment} Profile"): the next version when the numbers changed. */
+    private static function syncGarmentProfile(Store $store, JobOrder $jobOrder, string $source): ?Measurement
+    {
         $customData = $jobOrder->custom_order_data ?? [];
         $individual = $customData['individual_measurements'] ?? [];
 
@@ -244,6 +261,124 @@ class JobMeasurementSync
     }
 
     /**
+     * Body measurements are the same for every garment: around the body and across it. Lengths (top, sleeve, inseam,
+     * pants) depend on the garment and its style, so they stay in that garment's profile.
+     */
+    public const BODY_KEYS = [
+        'chest', 'bust', 'underbust', 'shoulders', 'shoulder', 'neck', 'back_width', 'front_width', 'armhole',
+        'bust_point_width', 'bust_point_height', 'bicep', 'elbow', 'forearm', 'wrist',
+        'waist', 'abdomen', 'high_hip', 'hips', 'thigh', 'knee', 'calf', 'front_rise', 'back_rise', 'crotch_depth',
+    ];
+
+    public const BODY_PROFILE = 'Body measurements';
+
+    /** "Body measurements", or "Ana — Body measurements" for someone the customer orders for. */
+    public static function bodyProfileName(string $wearer): string
+    {
+        return $wearer !== '' ? "{$wearer} — ".self::BODY_PROFILE : self::BODY_PROFILE;
+    }
+
+    private static function convert(string $value, string $from, string $to): string
+    {
+        if ($from === $to) {
+            return $value;
+        }
+        $n = $to === 'cm' ? (float) $value * 2.54 : (float) $value / 2.54;
+
+        return rtrim(rtrim(number_format($n, 1, '.', ''), '0'), '.');
+    }
+
+    /** The body numbers of a profile's metrics, in `$unit`. */
+    private static function bodyValues(array $metrics, string $unit): array
+    {
+        $from = (($metrics['unit'] ?? $metrics['_unit'] ?? 'in') === 'cm') ? 'cm' : 'in';
+        $out = [];
+        foreach (self::BODY_KEYS as $k) {
+            $v = trim((string) ($metrics[$k] ?? ''));
+            if ($v !== '' && is_numeric($v)) {
+                $out[$k] = self::convert($v, $from, $unit);
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Keeps the person's one "Body measurements" profile up to date: the body numbers just measured replace the old
+     * ones, the others stay (converted when the unit changed). A new version only when a number changed.
+     *
+     * @param  array<string,mixed>  $metrics  the measurements just taken, in `$unit`
+     */
+    public static function updateBodyProfile(Store $store, int $customerId, string $wearer, array $metrics, string $unit, string $source, string $note): ?Measurement
+    {
+        $unit = $unit === 'cm' ? 'cm' : 'in';
+        $new = self::bodyValues($metrics + ['unit' => $unit], $unit);
+        if ($new === []) {
+            return null;
+        }
+        $name = self::bodyProfileName($wearer);
+        $active = Measurement::where('store_id', $store->id)
+            ->where('customer_id', $customerId)
+            ->where('profile_name', $name)
+            ->whereNull('superseded_at')
+            ->first();
+
+        $merged = array_merge($active ? self::bodyValues((array) $active->metrics, $unit) : [], $new);
+        $ordered = [];
+        foreach (self::BODY_KEYS as $k) {
+            if (isset($merged[$k])) {
+                $ordered[$k] = $merged[$k];
+            }
+        }
+        $final = $ordered + ['unit' => $unit, 'garment' => 'body'];
+        if ($active && $active->metrics == $final) {
+            return $active;
+        }
+
+        return self::saveProfile($store, $customerId, $name, $final, [], $source, $note);
+    }
+
+    /**
+     * Customers measured before there was a "Body measurements" profile: one is made from their garment profiles
+     * (the newest number wins), once per person. Nothing happens for someone who already has one.
+     */
+    public static function ensureBodyProfiles(Store $store, int $customerId): void
+    {
+        $active = Measurement::where('store_id', $store->id)
+            ->where('customer_id', $customerId)
+            ->whereNull('superseded_at')
+            ->orderBy('updated_at')
+            ->orderBy('id')
+            ->get();
+        $byWearer = [];
+        foreach ($active as $m) {
+            if (($m->metrics['garment'] ?? null) === 'body' || str_ends_with((string) $m->profile_name, self::BODY_PROFILE)) {
+                $byWearer[$m->profile_name === self::BODY_PROFILE ? '' : trim(explode(' — ', (string) $m->profile_name, 2)[0])] = false;
+                continue;
+            }
+            $wearer = str_contains((string) $m->profile_name, ' — ') ? trim(explode(' — ', (string) $m->profile_name, 2)[0]) : '';
+            if (($byWearer[$wearer] ?? null) === false) {
+                continue;
+            }
+            $byWearer[$wearer][] = $m;
+        }
+        foreach ($byWearer as $wearer => $profiles) {
+            if ($profiles === false || $profiles === []) {
+                continue;
+            }
+            $newest = end($profiles);
+            $unit = (($newest->metrics['unit'] ?? $newest->metrics['_unit'] ?? 'in') === 'cm') ? 'cm' : 'in';
+            $merged = [];
+            foreach ($profiles as $m) {
+                $merged = array_merge($merged, self::bodyValues((array) $m->metrics, $unit));
+            }
+            if ($merged !== []) {
+                self::updateBodyProfile($store, $customerId, (string) $wearer, $merged, $unit, $newest->source ?: 'store_owner', 'Gathered from your saved profiles');
+            }
+        }
+    }
+
+    /**
      * Auto-sync any unlinked job orders for a customer into their measurement profiles.
      */
     public static function syncForCustomer(Store $store, int $customerId): void
@@ -257,5 +392,6 @@ class JobMeasurementSync
                 self::syncForJob($store, $job);
             }
         }
+        self::ensureBodyProfiles($store, $customerId);
     }
 }

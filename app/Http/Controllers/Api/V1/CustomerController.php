@@ -27,10 +27,10 @@ class CustomerController extends Controller
             return response()->json(['message' => "Only shop accounts can do this."], 403);
         }
 
-        // The Customers list: someone becomes the shop's customer when an order is made for them, or when the shop adds
-        // them on the Customers page. A booking or a consultation alone does not put anyone on it.
-        // ?all=1 is for the pickers (schedule a visit, start a consultation, new order): they also need the people who
-        // have only booked or visited so far, so the shop can choose them.
+        // The Customers list (team lead's rule, 2026-11-29): everyone with an order or an appointment at the shop, and
+        // everyone attached to it (added on the Customers page, or by a booking). The dashboard's pickers (Schedule
+        // Appointment, New Job Order) read this same list, so someone who has only booked so far can be chosen there.
+        // ?all=1 (older pickers) adds the same people.
         // A branch (picked by the owner with ?branch_id=, or the one a manager/staff account is pinned to) shows only
         // customers with an order (or, for ?all=1, a visit) there. "Add Customer" entries carry no branch: they show in
         // the consolidated view and on the Main Shop only.
@@ -46,7 +46,10 @@ class CustomerController extends Controller
                 $inBranch($store->appointments()->whereIn('status', ['confirmed', 'in_progress', 'completed']))->pluck('customer_id')->toArray(),
             );
         } else {
-            $others = $onHomeBranch ? $store->customers()->wherePivotNotNull('listed_at')->pluck('users.id')->toArray() : [];
+            $others = array_merge(
+                $onHomeBranch ? $store->customers()->pluck('users.id')->toArray() : [],
+                $inBranch($store->appointments())->pluck('customer_id')->toArray(),
+            );
         }
 
         $customerIds = collect(array_merge($jobCustomerIds, $others))->filter()->unique();
@@ -153,17 +156,20 @@ class CustomerController extends Controller
         // one, so the detail screen's measurement list never misses the customer's own measurements.
         JobMeasurementSync::syncForCustomer($store, $customer->id);
 
+        // Each version carries the orders made with it, so the profile can say "Used for ORD-0027" (like My Measurements).
         $measurements = $store->measurements()
             ->where('customer_id', $customer->id)
-            ->with('customer:id,name,email,contact_email')
+            ->with(['customer:id,name,email,contact_email', 'jobOrders' => fn ($q) => $q->select('id', 'measurement_id', 'order_number', 'status')->latest()])
             ->latest()
             ->get();
 
         $pin = BranchPin::of($request->user());
+        // Only what the profile shows (order, item, stage, money, branch): payments and production stages live on the
+        // order's own page. They made this answer ~80 KB for a customer with a dozen orders.
         $jobs = $store->jobOrders()
             ->where('customer_id', $customer->id)
             ->when($pin, fn ($q) => $q->where('store_branch_id', $pin))
-            ->with(['service', 'assignedStaff:id,name', 'staffStages', 'payments.recordedBy:id,name', 'branch:id,name'])
+            ->with(['service:id,name', 'catalogItem:id,name', 'branch:id,name', 'assignedStaff:id,name'])
             ->latest()
             ->get();
 
@@ -265,7 +271,7 @@ class CustomerController extends Controller
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'email' => 'nullable|email',
-            'phone' => ['required', 'string', 'max:20', $this->mobileRule()],
+            'phone' => ['required', 'string', 'max:30', $this->mobileRule()],
             'gender' => 'nullable|in:male,female',
             'suki_tag' => 'nullable|string|max:50',
             'notes' => 'nullable|string|max:2000',
@@ -399,7 +405,7 @@ class CustomerController extends Controller
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'email' => 'nullable|email',
-            'phone' => ['required', 'string', 'max:20', $this->mobileRule()],
+            'phone' => ['required', 'string', 'max:30', $this->mobileRule()],
             'gender' => 'nullable|in:male,female',
             'suki_tag' => 'nullable|string|max:50',
             'notes' => 'nullable|string|max:2000',
@@ -551,19 +557,12 @@ class CustomerController extends Controller
             || $store->appointments()->where('customer_id', $customer->id)->whereIn('status', ['confirmed', 'in_progress', 'completed'])->exists();
     }
 
-    /** A Philippine mobile number (0917 123 4567, +63 917 123 4567 …), so "097" or a landline is turned away. */
+    /** Accept canonical Philippine numbers and valid international/domestic contact numbers. */
     private function mobileRule(): \Closure
     {
         return function (string $attribute, mixed $value, \Closure $fail) {
             if (PhoneNumber::normalize((string) $value) === null) {
-                $digits = preg_replace('/\D+/', '', (string) $value);
-                if (str_starts_with($digits, '09') && strlen($digits) > 11) {
-                    $fail("Mobile number has ".strlen($digits)." digits. Philippine mobile numbers must be exactly 11 digits (e.g. 0977 704 4683).");
-                } elseif (str_starts_with($digits, '09') && strlen($digits) < 11) {
-                    $fail("Mobile number has only ".strlen($digits)." digits. Philippine mobile numbers must be exactly 11 digits.");
-                } else {
-                    $fail("Enter an 11-digit Philippine mobile number starting with 09 (e.g. 0977 704 4683).");
-                }
+                $fail('Enter a valid contact number, for example 0917 123 4567 or +639171234567.');
             }
         };
     }

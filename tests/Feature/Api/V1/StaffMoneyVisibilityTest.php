@@ -60,6 +60,8 @@ class StaffMoneyVisibilityTest extends TestCase
             'order_number' => 'JO-1', 'total_amount' => 12345.67, 'balance' => 6000.5, 'discount_amount' => 100, 'rush_fee' => 250, 'status' => 'balance_handover', 'uses_confirmation_flow' => true,
             'quotation' => ['base_price' => 12345.67, 'additional_charges' => [['label' => 'x', 'amount' => 999]]], 'quotation_status' => 'final',
             'custom_order_data' => ['item_rate' => '450'],
+            // Plain staff see only the orders assigned to them (team lead's rule).
+            'assigned_staff_id' => $this->staff->id,
         ]);
         $this->job->payments()->create(['amount' => 6345.17, 'payment_method' => 'cash', 'source' => 'walk_in', 'type' => 'deposit', 'verified_at' => now(), 'recorded_by' => $this->owner->id]);
     }

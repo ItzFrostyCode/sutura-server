@@ -10,6 +10,7 @@ use App\Models\Store;
 use App\Support\OrderRefundSuggestion;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Cancellation refunds: a suggestion with its basis, and the owner's recorded decision.
@@ -56,19 +57,43 @@ class OrderRefundController extends Controller
             return response()->json(['success' => false, 'message' => 'Tell us why the amount differs from the suggested ₱'.number_format($s['suggested_amount'], 2).'.', 'errors' => ['adjustment_reason' => ['A reason is required when you change the suggested amount.']]], 422);
         }
 
-        $refund = $jobOrder->refunds()->create([
-            'stage' => $s['stage'],
-            'paid_amount' => $s['paid_amount'],
-            'non_refundable_amount' => $s['non_refundable_amount'],
-            'non_refundable_note' => $v['non_refundable_note'] ?? null,
-            'suggested_amount' => $s['suggested_amount'],
-            'approved_amount' => $approved,
-            'basis' => $s['basis'],
-            'adjustment_reason' => $v['adjustment_reason'] ?? null,
-            'notes' => $v['notes'] ?? null,
-            'recorded_by' => $request->user()->id,
-            'refunded_at' => ! empty($v['mark_refunded']) ? now() : null,
-        ]);
+        $refund = DB::transaction(function () use ($jobOrder, $request, $v, $s, $approved) {
+            $locked = JobOrder::whereKey($jobOrder->id)->lockForUpdate()->firstOrFail();
+            $existing = $locked->refunds()->get();
+            $alreadyApproved = (float) $existing->sum('approved_amount');
+            $remaining = round(max(0.0, $s['paid_amount'] - $alreadyApproved), 2);
+
+            if ($approved > $remaining + 0.005) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'approved_amount' => ['The total refunds cannot exceed the ₱'.number_format($s['paid_amount'], 2).' paid. Remaining refundable amount is ₱'.number_format($remaining, 2).'.'],
+                ]);
+            }
+
+            $duplicate = $existing->first(fn ($r) =>
+                abs((float) $r->approved_amount - $approved) < 0.005
+                && (string) ($r->notes ?? '') === (string) ($v['notes'] ?? null)
+                && (string) ($r->adjustment_reason ?? '') === (string) ($v['adjustment_reason'] ?? null)
+            );
+            if ($duplicate) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'approved_amount' => ['This refund has already been recorded.'],
+                ]);
+            }
+
+            return $locked->refunds()->create([
+                'stage' => $s['stage'],
+                'paid_amount' => $s['paid_amount'],
+                'non_refundable_amount' => $s['non_refundable_amount'],
+                'non_refundable_note' => $v['non_refundable_note'] ?? null,
+                'suggested_amount' => $s['suggested_amount'],
+                'approved_amount' => $approved,
+                'basis' => $s['basis'],
+                'adjustment_reason' => $v['adjustment_reason'] ?? null,
+                'notes' => $v['notes'] ?? null,
+                'recorded_by' => $request->user()->id,
+                'refunded_at' => ! empty($v['mark_refunded']) ? now() : null,
+            ]);
+        });
         $this->logOrderAction($request, $store, $jobOrder, 'order_refund_recorded', ['approved' => $approved, 'suggested' => $s['suggested_amount'], 'stage' => $s['stage']]);
 
         return response()->json(['success' => true, 'message' => 'Refund recorded.', 'data' => $refund], 201);

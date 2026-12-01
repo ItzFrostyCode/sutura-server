@@ -28,6 +28,7 @@ class Store extends Model
         'gcash_number', 'gcash_account_name', 'bank_name', 'bank_account_number', 'bank_account_name',
         'gcash_qr_path', 'bank_qr_path',
         'cancellation_policy',
+        'standard_size_chart', 'size_guide',
     ];
 
     /** Shown to the customer before they approve a quotation, unless the shop wrote its own. */
@@ -86,6 +87,8 @@ class Store extends Model
         'rush_fee_per_piece' => 'float',
         'sms_events' => 'array',
         'max_appointments_per_day' => 'integer',
+        'standard_size_chart' => 'array',
+        'size_guide' => 'array',
     ];
 
     protected $appends = [

@@ -31,6 +31,8 @@ class JobOrderTrackingController extends Controller
         $jobOrders = JobOrder::where('customer_id', $request->user()->id)
             ->with([
                 'store:id,name,slug,logo_path', 'service:id,name,service_types,image_url', 'catalogItem:id,name,fabric_image_url', 'catalogItem.images:id,catalog_item_id,image_url,is_primary',
+                // A combo package order (one job order for the whole set): its name and what it includes.
+                'servicePackage:id,name', 'servicePackage.services:services.id,services.name',
                 // Only the still-unverified GCash/PayMaya rows — these never
                 // touched balance/payment_status (JobOrderController::pay()),
                 // so without this the customer sees no acknowledgement at
@@ -70,6 +72,7 @@ class JobOrderTrackingController extends Controller
             'progress' => OrderProgress::for($jobOrder),
             'garment_category' => $jobOrder->garment_category,
             'catalog_item_name' => $jobOrder->catalogItem?->name,
+            'service_package' => $jobOrder->servicePackage ? ['id' => $jobOrder->servicePackage->id, 'name' => $jobOrder->servicePackage->name, 'services' => $jobOrder->servicePackage->services->pluck('name')] : null,
             // A thumbnail for My Orders: the order's own reference photo, else the design's or the service's picture
             // (same order of fallbacks as myOrderDetail()'s reference_images).
             'image' => ($jobOrder->reference_images[0] ?? null)
@@ -143,6 +146,7 @@ class JobOrderTrackingController extends Controller
         $jobOrder->load([
             'store:id,name,slug,logo_path', 'service:id,name,service_types,image_url',
             'catalogItem:id,name,fabric_image_url', 'catalogItem.images', 'staffStages',
+            'servicePackage:id,name', 'servicePackage.services:services.id,services.name',
             'measurement',
             'payments' => fn ($q) => $q->whereNull('verified_at')->whereNull('rejected_at'),
         ]);
@@ -169,12 +173,15 @@ class JobOrderTrackingController extends Controller
                 'order_number' => $jobOrder->order_number,
                 'tracking_code' => PublicStage::of($jobOrder) !== null ? $jobOrder->tracking_code : null,
                 'status' => $jobOrder->status,
+                // Until when the customer may cancel it themselves (1 day after ordering, before work starts); null = not anymore.
+                'self_cancel_until' => CustomerOrderCancelController::cancellableUntil($jobOrder)?->toIso8601String(),
                 'progress' => OrderProgress::for($jobOrder),
                 // The other parts of a split order, with the overall figures (the customer pays them all).
                 'batch' => \App\Support\OrderBatches::summary($jobOrder, true),
                 'garment_category' => $jobOrder->garment_category,
                 'catalog_item_name' => $jobOrder->catalogItem?->name,
                 'service_name' => $jobOrder->service?->name,
+                'service_package' => $jobOrder->servicePackage ? ['id' => $jobOrder->servicePackage->id, 'name' => $jobOrder->servicePackage->name, 'services' => $jobOrder->servicePackage->services->pluck('name')] : null,
                 'is_rush' => (bool) $jobOrder->is_rush,
                 'rush_fee' => (float) ($jobOrder->rush_fee ?? 0),
                 'discount_amount' => (float) ($jobOrder->discount_amount ?? 0),
@@ -187,9 +194,12 @@ class JobOrderTrackingController extends Controller
                 'fitting_message' => $jobOrder->status === 'ready_for_fitting' ? $jobOrder->fittingMessage() : null,
                 'pipeline' => $this->pipelineFor($jobOrder),
                 'quantity' => $jobOrder->orderedQuantity(),
-            'garments' => $jobOrder->garmentCount(),
-            'sold_as' => $jobOrder->soldAsSet() ? 'set' : 'garment',
-                'people_count' => $jobOrder->custom_order_data['people_count'] ?? null,
+                'garments' => $jobOrder->garmentCount(),
+                'sold_as' => $jobOrder->soldAsSet() ? 'set' : 'garment',
+                'people_count' => $jobOrder->peopleCount() ?: ($jobOrder->custom_order_data['people_count'] ?? null),
+                'uses_normalized_items' => (bool) $jobOrder->uses_normalized_items,
+                'roster_summary' => $jobOrder->roster_summary,
+                'items_preview' => $jobOrder->uses_normalized_items ? $jobOrder->orderItems()->with('recipient:id,name,cut')->limit(25)->get() : [],
                 'total_amount' => (float) $jobOrder->total_amount,
                 'balance' => (float) $jobOrder->balance,
                 'payment_status' => $jobOrder->payment_status,
@@ -254,11 +264,11 @@ class JobOrderTrackingController extends Controller
 
         $metrics = ! empty($profileMetrics) ? $profileMetrics : $directMetrics;
 
-        $size = $custom['size'] ?? $custom['top_size'] ?? null;
-        $unit = $custom['unit'] ?? 'in';
+        $size = $custom['standard_size'] ?? $custom['size'] ?? $custom['top_size'] ?? null;
+        $unit = $custom['unit'] ?? $custom['roster_unit'] ?? ($profileMetrics['unit'] ?? 'in');
         $roster = is_array($custom['team_roster'] ?? null) ? $custom['team_roster'] : null;
 
-        if (empty($metrics) && empty($size) && empty($roster) && ! $jobOrder->measurement_source) {
+        if (empty($metrics) && empty($size) && empty($roster) && ! $jobOrder->measurement_source && ! $jobOrder->uses_normalized_items) {
             return null;
         }
 
@@ -430,7 +440,7 @@ class JobOrderTrackingController extends Controller
         // repeats per shop, so accepting it would let anyone walk through other customers' orders.
         $jobOrder = JobOrder::where('tracking_code', $raw)
             ->orWhereRaw("REPLACE(REPLACE(tracking_code, '-', ''), ' ', '') = ?", [$normalized])
-            ->with(['store:id,name,slug,logo_path', 'service:id,name,service_types', 'catalogItem:id,name', 'staffStages'])
+            ->with(['store:id,name,slug,logo_path', 'service:id,name,service_types', 'catalogItem:id,name', 'servicePackage:id,name', 'servicePackage.services:services.id,services.name', 'staffStages'])
             ->first();
 
         if (! $jobOrder) {
@@ -449,8 +459,8 @@ class JobOrderTrackingController extends Controller
                 'garment_category' => $jobOrder->garment_category,
                 'catalog_item_name' => $jobOrder->catalogItem?->name,
                 'service_name' => $jobOrder->service?->name,
-                // Combo packages were dropped in this system (no servicePackage relation), so always none.
-                'service_package' => null,
+                // A combo package order: its name and the services it includes (packages are back, 2026-11-28).
+                'service_package' => $jobOrder->servicePackage ? ['id' => $jobOrder->servicePackage->id, 'name' => $jobOrder->servicePackage->name, 'services' => $jobOrder->servicePackage->services->pluck('name')] : null,
                 'is_rush' => (bool) $jobOrder->is_rush,
                 'due_date' => $jobOrder->due_date,
                 'estimated_ready_at' => $jobOrder->estimated_ready_at,

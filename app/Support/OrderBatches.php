@@ -16,9 +16,12 @@ class OrderBatches
 {
     public const SPLIT_STATUSES = ['pending', 'confirmed', 'awaiting_materials'];
 
-    /** How many people an order is for (its team list). */
+    /** How many people an order is for (normalized recipients, else its legacy team list). */
     public static function people(JobOrder $job): int
     {
+        if ($job->uses_normalized_items) {
+            return $job->peopleCount();
+        }
         $roster = $job->custom_order_data['team_roster'] ?? [];
 
         return is_array($roster) ? count($roster) : 0;
@@ -89,7 +92,9 @@ class OrderBatches
     {
         $data = (array) $parent->custom_order_data;
         $roster = array_values((array) ($data['team_roster'] ?? []));
-        $n = count($roster);
+        $usingNormalized = $parent->uses_normalized_items && $roster === [];
+        $normRecipients = $usingNormalized ? $parent->recipients()->with('items')->get()->values() : collect();
+        $n = $usingNormalized ? $normRecipients->count() : count($roster);
         if (! self::canSplit($parent)) {
             return ['ok' => false, 'message' => 'Only a group order that has not started production can be split.'];
         }
@@ -113,8 +118,12 @@ class OrderBatches
         $total = (float) $parent->total_amount;
         $discount = (float) $parent->discount_amount;
         // The default share is by pieces, not heads: a wearer with 3 polos carries more of the price than one with 1.
-        $piecesOf = fn (array $people) => JobOrder::rosterPieces(array_map(fn ($i) => $roster[$i] ?? [], $people));
-        $allPieces = JobOrder::rosterPieces($roster);
+        $piecesOf = $usingNormalized
+            ? fn (array $people) => collect($people)->sum(fn ($i) => $normRecipients->get($i)?->items->sum('quantity') ?? 0)
+            : fn (array $people) => JobOrder::rosterPieces(array_map(fn ($i) => $roster[$i] ?? [], $people));
+        $allPieces = $usingNormalized
+            ? (int) $normRecipients->sum(fn ($r) => $r->items->sum('quantity'))
+            : JobOrder::rosterPieces($roster);
         $per = $allPieces > 0 ? $total / $allPieces : 0.0;
         $parts = [];
         foreach ($groups as $g) {
@@ -137,7 +146,7 @@ class OrderBatches
         $children = [];
         JobOrder::$quietCreate = true;
         try {
-            DB::transaction(function () use ($store, $parent, $parts, $roster, $data, $total, $newTotal, $newDiscount, $newBalance, $paid, $actor, $ip, &$children) {
+            DB::transaction(function () use ($store, $parent, $parts, $roster, $usingNormalized, $normRecipients, $data, $total, $newTotal, $newDiscount, $newBalance, $paid, $actor, $ip, &$children) {
                 $rootId = $parent->batchRootId();
                 $root = $rootId === $parent->id ? $parent : JobOrder::findOrFail($rootId);
                 $nextNo = (int) JobOrder::where('id', $rootId)->orWhere('parent_order_id', $rootId)->max('batch_no');
@@ -150,10 +159,10 @@ class OrderBatches
                     $nextNo++;
                     $child = $parent->replicate();
                     $childData = array_merge($data, [
-                        'team_roster' => $subset($roster, $idx),
+                        'team_roster' => $usingNormalized ? null : $subset($roster, $idx),
                         'people_count' => count($idx),
                     ]);
-                    if (count($specRows) === count($roster)) {
+                    if (! $usingNormalized && count($specRows) === count($roster)) {
                         $childData['spec_table'] = array_merge((array) $data['spec_table'], ['rows' => $subset($specRows, $idx)]);
                     }
                     $child->forceFill([
@@ -169,10 +178,19 @@ class OrderBatches
                         'balance' => round($part['total'] - $part['discount'], 2),
                         'payment_status' => 'unpaid',
                         'custom_order_data' => $childData,
+                        'uses_normalized_items' => $usingNormalized || $parent->uses_normalized_items,
                         'quotation' => self::scaleQuotation($parent->quotation, $total > 0 ? $part['total'] / $total : 0, $part['total']),
                         'released_with_balance_at' => null,
                         'balance_due_by' => null,
                     ])->save();
+                    if ($usingNormalized) {
+                        $movedRecIds = array_values(array_filter(array_map(fn ($i) => $normRecipients->get($i)?->id, $idx)));
+                        if ($movedRecIds !== []) {
+                            \App\Models\JobOrderRecipient::whereIn('id', $movedRecIds)->update(['job_order_id' => $child->id]);
+                            \App\Models\JobOrderItem::whereIn('recipient_id', $movedRecIds)->update(['job_order_id' => $child->id]);
+                        }
+                        JobOrderRosterService::recomputeOrderSummary($child);
+                    }
                     foreach ($parent->assignees as $a) {
                         $child->assignees()->create(['user_id' => $a->user_id, 'role' => $a->role, 'note' => $a->note, 'assigned_by' => $a->assigned_by]);
                     }
@@ -182,9 +200,13 @@ class OrderBatches
                 }
 
                 $moved = array_merge(...array_map(fn ($p) => $p['g']['people'], $parts));
-                $stay = array_values(array_diff(array_keys($roster), $moved));
-                $parentData = array_merge($data, ['team_roster' => $subset($roster, $stay), 'people_count' => count($stay)]);
-                if (count($specRows) === count($roster)) {
+                $stayCount = $usingNormalized ? ($normRecipients->count() - count($moved)) : count($roster) - count($moved);
+                $stay = $usingNormalized ? [] : array_values(array_diff(array_keys($roster), $moved));
+                $parentData = array_merge($data, [
+                    'team_roster' => $usingNormalized ? null : $subset($roster, $stay),
+                    'people_count' => $stayCount,
+                ]);
+                if (! $usingNormalized && count($specRows) === count($roster)) {
                     $parentData['spec_table'] = array_merge((array) $data['spec_table'], ['rows' => $subset($specRows, $stay)]);
                 }
                 $parent->forceFill([
@@ -195,11 +217,14 @@ class OrderBatches
                     'batch_no' => $parent->batch_no ?? 1,
                     'group_kind' => 'batch',
                 ])->save();
+                if ($usingNormalized) {
+                    JobOrderRosterService::recomputeOrderSummary($parent);
+                }
                 if ($root->id !== $parent->id && ! $root->batch_no) {
                     $root->forceFill(['batch_no' => 1])->save();
                 }
                 $store->auditLogs()->create(['user_id' => $actor->id, 'action' => 'order_split', 'model_type' => JobOrder::class, 'model_id' => $parent->id,
-                    'payload' => ['children' => array_map(fn ($c) => $c->id, $children), 'people_left' => count($stay), 'total_left' => $newTotal], 'ip_address' => $ip]);
+                    'payload' => ['children' => array_map(fn ($c) => $c->id, $children), 'people_left' => $stayCount, 'total_left' => $newTotal], 'ip_address' => $ip]);
             });
         } finally {
             JobOrder::$quietCreate = false;

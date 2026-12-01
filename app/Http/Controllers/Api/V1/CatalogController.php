@@ -83,7 +83,7 @@ class CatalogController extends Controller
         }
 
         $query = $store->catalogItems()
-            ->with(['images', 'recommendations.recommendedItem', 'service:id,name', 'customApparelType'])
+            ->with(['images', 'recommendations.recommendedItem', 'service:id,name', 'customApparelType', 'sizingResources'])
             ->withCount(['saves', 'reviews', 'catalogOrders', 'jobOrders'])
             ->withAvg('reviews', 'rating')
             ->withSum('catalogOrders as catalog_revenue', 'total_amount')
@@ -323,6 +323,10 @@ class CatalogController extends Controller
         match ($request->string('sort_by')->toString()) {
             'price_asc' => $query->orderBy('price'),
             'price_desc' => $query->orderByDesc('price'),
+            'sold_asc' => $query->orderByRaw('((SELECT COUNT(*) FROM catalog_orders co WHERE co.catalog_item_id = catalog_items.id) + (SELECT COUNT(*) FROM job_orders jo WHERE jo.catalog_item_id = catalog_items.id AND jo.deleted_at IS NULL)) ASC'),
+            'sold_desc' => $query->orderByRaw('((SELECT COUNT(*) FROM catalog_orders co WHERE co.catalog_item_id = catalog_items.id) + (SELECT COUNT(*) FROM job_orders jo WHERE jo.catalog_item_id = catalog_items.id AND jo.deleted_at IS NULL)) DESC'),
+            'saved_desc' => $query->orderByDesc('saves_count'),
+            'saved_asc' => $query->orderBy('saves_count'),
             // No real relevance-scoring infra exists (no search-rank column,
             // no full-text index) -- "Top Sales" is the one sort here with
             // an honest signal to order by.
@@ -404,6 +408,10 @@ class CatalogController extends Controller
             'sizes.*' => 'string|max:50',
             'description' => 'nullable|string',
             'garment_type' => $garmentTypeRule,
+            // The dashboard form's Department → Subcategory → Structure (the team lead's catalog form).
+            'department' => ['nullable', 'string', Rule::in(CatalogItem::FORM_DEPARTMENTS)],
+            'subcategory' => 'nullable|string|max:60',
+            'garment_structure' => ['nullable', 'string', Rule::in(CatalogItem::FORM_GARMENT_STRUCTURES)],
             'size_chart_image_url' => 'nullable|string|max:500',
             'size_chart_columns' => 'nullable|array',
             'size_chart_rows' => 'nullable|array',
@@ -445,6 +453,9 @@ class CatalogController extends Controller
             'sizes' => $validated['sizes'] ?? null,
             'description' => $validated['description'] ?? null,
             'garment_type' => $validated['garment_type'] ?? null,
+            'department' => $validated['department'] ?? null,
+            'subcategory' => $validated['subcategory'] ?? null,
+            'garment_structure' => $validated['garment_structure'] ?? null,
             // Made-to-order only — no ready-to-wear inventory or rental stock,
             // the approved thesis frames this as a tailoring tracker, not a
             // retail/rental system.
@@ -524,6 +535,7 @@ class CatalogController extends Controller
 
         $relations = [
             'images',
+            'sizingResources',
             'recommendations.recommendedItem.images',
             'reviews' => fn ($q) => $q->with('user:id,name,profile_picture')->latest()->limit(50),
             // The item detail page's own "visit this store" card — same
@@ -639,6 +651,10 @@ class CatalogController extends Controller
             'sizes.*' => 'string|max:50',
             'description' => 'nullable|string',
             'garment_type' => $garmentTypeRule,
+            // The dashboard form's Department → Subcategory → Structure (the team lead's catalog form).
+            'department' => ['nullable', 'string', Rule::in(CatalogItem::FORM_DEPARTMENTS)],
+            'subcategory' => 'nullable|string|max:60',
+            'garment_structure' => ['nullable', 'string', Rule::in(CatalogItem::FORM_GARMENT_STRUCTURES)],
             'size_chart_image_url' => 'nullable|string|max:500',
             'size_chart_columns' => 'nullable|array',
             'size_chart_rows' => 'nullable|array',
@@ -706,6 +722,9 @@ class CatalogController extends Controller
             'material' => array_key_exists('material', $validated) ? $validated['material'] : $catalog->material,
             'description' => array_key_exists('description', $validated) ? $validated['description'] : $catalog->description,
             'garment_type' => array_key_exists('garment_type', $validated) ? $validated['garment_type'] : $catalog->garment_type,
+            'department' => array_key_exists('department', $validated) ? $validated['department'] : $catalog->department,
+            'subcategory' => array_key_exists('subcategory', $validated) ? $validated['subcategory'] : $catalog->subcategory,
+            'garment_structure' => array_key_exists('garment_structure', $validated) ? $validated['garment_structure'] : $catalog->garment_structure,
             'size_chart_image_url' => array_key_exists('size_chart_image_url', $validated) ? $validated['size_chart_image_url'] : $catalog->size_chart_image_url,
             'size_chart_columns' => array_key_exists('size_chart_columns', $validated) ? $validated['size_chart_columns'] : $catalog->size_chart_columns,
             'size_chart_rows' => array_key_exists('size_chart_rows', $validated) ? $validated['size_chart_rows'] : $catalog->size_chart_rows,

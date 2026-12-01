@@ -8,6 +8,7 @@ use App\Http\Requests\Auth\LoginRequest;
 use App\Http\Requests\Auth\RegisterRequest;
 use App\Http\Requests\Auth\ResetPasswordRequest;
 use App\Models\PendingOwnerSignup;
+use App\Models\RememberedDeviceToken;
 use App\Models\Role;
 use App\Models\User;
 use App\Notifications\CustomerWelcomeNotification;
@@ -45,7 +46,13 @@ class AuthController extends Controller
         // shadow account was created at the store counter matching this phone
         // number with a synthetic email (walkin_%@sutura.com):
         if (! $existing && $request->filled('phone')) {
-            $existing = User::where('phone', $request->phone)
+            $canonical = \App\Support\PhoneNumber::normalize($request->phone);
+            $phoneVariants = collect([$canonical, $request->phone])->filter()->unique()->values();
+            if ($canonical && str_starts_with($canonical, '+63')) {
+                $national = '0'.substr($canonical, 3);
+                $phoneVariants->push($national, substr($canonical, 1));
+            }
+            $existing = User::whereIn('phone', $phoneVariants->all())
                 ->where('email', 'like', 'walkin_%@sutura.com')
                 ->whereNull('password_set_at')
                 ->first();
@@ -96,6 +103,7 @@ class AuthController extends Controller
             'data' => [
                 'user' => $user->load('roles:id,name'),
                 'token' => $token,
+                'device_token' => RememberedDeviceToken::issueForUser($user, $request->userAgent()),
             ],
         ], 201);
     }
@@ -172,8 +180,112 @@ class AuthController extends Controller
             return response()->json(['success' => false, 'message' => $mismatch], 422);
         }
 
-        $token = $user->createToken('auth_token')->plainTextToken;
         ActivityRecorder::forUser($request, $user, 'signed_in', 'Signed in');
+        $deviceToken = RememberedDeviceToken::issueForUser($user, $request->userAgent());
+
+        return response()->json([
+            'success' => true,
+            'data' => $this->issueSessionPayload($user, $deviceToken),
+        ]);
+    }
+
+    /**
+     * One-tap sign-in for a remembered profile on this browser using a rotated
+     * device token (never a password bypass — requires a cryptographically random
+     * token previously issued after full authentication).
+     */
+    public function quickLogin(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'user_id' => ['required', 'integer'],
+            'device_token' => ['required', 'string', 'min:32', 'max:128'],
+            'portal' => ['nullable', 'string', 'in:customer,store'],
+        ]);
+
+        $user = User::find($validated['user_id']);
+        if (! $user) {
+            return response()->json([
+                'success' => false,
+                'code' => 'device_token_invalid',
+                'message' => 'Your remembered profile on this browser expired. Please enter your password.',
+            ], 401);
+        }
+
+        $roles = $user->roles()->pluck('name');
+        if ($roles->contains('admin')) {
+            return response()->json([
+                'success' => false,
+                'code' => 'device_token_invalid',
+                'message' => 'Please enter your password to sign in.',
+            ], 401);
+        }
+
+        if ($user instanceof \Illuminate\Contracts\Auth\MustVerifyEmail && ! $user->hasVerifiedEmail()) {
+            return response()->json([
+                'success' => false,
+                'code' => 'email_unverified',
+                'message' => 'Please verify your email address before signing in.',
+            ], 403);
+        }
+
+        if ($user->suspended_at !== null) {
+            return response()->json([
+                'success' => false,
+                'message' => 'This account has been suspended. Please contact SUTURA support.',
+            ], 403);
+        }
+
+        if ($mismatch = $this->portalMismatch($validated['portal'] ?? null, $roles->all())) {
+            return response()->json(['success' => false, 'message' => $mismatch], 422);
+        }
+
+        $newDeviceToken = RememberedDeviceToken::rotateForUser($user->id, $validated['device_token']);
+        if (! $newDeviceToken) {
+            return response()->json([
+                'success' => false,
+                'code' => 'device_token_invalid',
+                'message' => 'Your remembered profile on this browser expired. Please enter your password.',
+            ], 401);
+        }
+
+        ActivityRecorder::forUser($request, $user, 'signed_in', 'Signed in with remembered profile');
+
+        return response()->json([
+            'success' => true,
+            'data' => $this->issueSessionPayload($user, $newDeviceToken),
+        ]);
+    }
+
+    public function rememberDevice(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        if ($user->hasRole('admin')) {
+            return response()->json(['success' => false, 'message' => 'Not supported for admin accounts.'], 403);
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'device_token' => RememberedDeviceToken::issueForUser($user, $request->userAgent()),
+            ],
+        ]);
+    }
+
+    public function forgetDevice(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'user_id' => ['required', 'integer'],
+            'device_token' => ['required', 'string', 'min:32', 'max:128'],
+        ]);
+
+        RememberedDeviceToken::revokeToken((int) $validated['user_id'], $validated['device_token']);
+
+        return response()->json(['success' => true]);
+    }
+
+    private function issueSessionPayload(User $user, string $deviceToken): array
+    {
+        $token = $user->createToken('auth_token')->plainTextToken;
 
         $user->load('roles:id,name', 'stores');
 
@@ -188,15 +300,13 @@ class AuthController extends Controller
         $store = $user->stores->first() ?? $staffProfile?->store;
         $store?->loadMissing('owner:id,name,email');
 
-        return response()->json([
-            'success' => true,
-            'data' => [
-                'user' => $user,
-                'staff_profile' => $staffProfile,
-                'store' => $store,
-                'token' => $token,
-            ],
-        ]);
+        return [
+            'user' => $user,
+            'staff_profile' => $staffProfile,
+            'store' => $store,
+            'token' => $token,
+            'device_token' => $deviceToken,
+        ];
     }
 
     /**
@@ -292,6 +402,7 @@ class AuthController extends Controller
 
                 // Invalidate all existing tokens/sessions on password reset
                 $user->tokens()->delete();
+                RememberedDeviceToken::revokeAllForUser($user->id);
 
                 ActivityRecorder::forUser(request(), $user, 'password_reset', 'Reset their password with an email link');
             }

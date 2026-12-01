@@ -28,8 +28,10 @@ class StaffOverviewController extends Controller
         $user = $request->user();
         $branchId = $user->staffProfile->store_branch_id ?? null;
         $scope = fn ($q) => $q->when($branchId, fn ($qq) => $qq->where('store_branch_id', $branchId));
+        // Plain staff see only the orders assigned to them (team lead's rule), so their Home counts and lists those.
+        $plainStaff = ! $user->hasRole('store_owner') && ! $user->hasRole('branch_manager') && $user->hasRole('staff');
 
-        $jobs = fn () => $scope($store->jobOrders());
+        $jobs = fn () => $scope($store->jobOrders())->when($plainStaff, fn ($q) => $q->assignedTo($user->id));
         $fittings = fn () => $scope($store->appointments())
             ->where('appointment_type', 'fitting')
             ->whereIn('status', ['pending', 'confirmed', 'in_progress'])

@@ -17,8 +17,25 @@ class RegisterRequest extends FormRequest
     /** Trim and collapse spaces in the name before validating. */
     protected function prepareForValidation(): void
     {
+        if (! $this->filled('name') && ($this->filled('first_name') || $this->filled('last_name'))) {
+            $composed = collect([
+                $this->input('first_name'),
+                $this->input('middle_name'),
+                $this->input('last_name'),
+                $this->input('suffix'),
+            ])->map(fn ($v) => trim((string) $v))->filter()->implode(' ');
+            if ($composed !== '') {
+                $this->merge(['name' => $composed]);
+            }
+        }
         if ($this->has('name')) {
             $this->merge(['name' => trim(preg_replace('/\s+/u', ' ', (string) $this->input('name')))]);
+        }
+        if ($this->has('phone') && trim((string) $this->input('phone')) !== '') {
+            $normalized = \App\Support\PhoneNumber::normalize((string) $this->input('phone'));
+            if ($normalized !== null) {
+                $this->merge(['phone' => $normalized]);
+            }
         }
     }
 

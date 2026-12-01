@@ -60,6 +60,11 @@ class OrderCancelController extends Controller
             'note' => $v['note'] ?? null,
             'by' => $request->user()->id,
             'at' => now()->toIso8601String(),
+            'previous_status' => $oldStatus,
+            'production_status' => $jobOrder->production_started_at ? 'started' : 'not_started',
+            'total_amount' => (float) $jobOrder->total_amount,
+            'paid_amount' => (float) $jobOrder->payments()->whereNull('rejected_at')->whereNotNull('verified_at')->sum('amount'),
+            'branch_id' => $jobOrder->store_branch_id,
         ];
 
         DB::transaction(function () use ($jobOrder, $v, $record, $oldStatus) {

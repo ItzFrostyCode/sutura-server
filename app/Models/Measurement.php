@@ -50,4 +50,10 @@ class Measurement extends Model
     {
         return $this->hasMany(JobOrder::class);
     }
+
+    /** Normalized garment line items referencing this measurement profile version. */
+    public function orderItems(): HasMany
+    {
+        return $this->hasMany(JobOrderItem::class, 'measurement_id');
+    }
 }

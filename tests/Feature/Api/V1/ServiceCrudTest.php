@@ -85,6 +85,22 @@ class ServiceCrudTest extends TestCase
         ]);
     }
 
+    public function test_an_empty_minimum_order_uses_the_existing_no_extra_minimum_value(): void
+    {
+        $res = $this->actingAs($this->user)->postJson("/api/v1/stores/{$this->store->id}/services", [
+            'name' => 'Custom Shirt',
+            'service_category' => 'custom_tailoring',
+            'min_order_qty' => null,
+            'pricing_tiers' => [['label' => 'Shirt', 'amount' => 500]],
+        ]);
+
+        $res->assertStatus(201)->assertJsonPath('data.min_order_qty', 1);
+        $this->assertDatabaseHas('services', [
+            'id' => $res->json('data.id'),
+            'min_order_qty' => 1,
+        ]);
+    }
+
     public function test_owner_can_view_single_service(): void
     {
         $service = Service::create([
@@ -178,9 +194,9 @@ class ServiceCrudTest extends TestCase
             'capabilities' => ['bulk_orders'],
             'min_order_qty' => 12,
             'roster_fields' => [
-                ['id' => 'r1', 'label' => 'Jersey Number', 'type' => 'number', 'required' => true],
-                ['id' => 'r2', 'label' => 'Player Name', 'type' => 'text', 'required' => true],
-                ['id' => 'r3', 'label' => 'Position', 'type' => 'text', 'required' => false],
+                ['id' => 'r1', 'label' => 'Department', 'type' => 'text', 'required' => true],
+                ['id' => 'r2', 'label' => 'Section', 'type' => 'text', 'required' => true],
+                ['id' => 'r3', 'label' => 'Team', 'type' => 'text', 'required' => false],
             ],
             'size_chart_columns' => ['Chest', 'Length'],
             'size_chart_rows' => [
@@ -188,7 +204,7 @@ class ServiceCrudTest extends TestCase
                 ['size' => 'M', 'values' => ['38', '27']],
             ],
             // A customer-facing description is required to publish (Services decision S3, 2026-11-04).
-            'description' => 'Full sublimation team jerseys.',
+            'description' => 'Cut-and-sew team jerseys.',
             'is_active' => true,
         ];
 
@@ -199,9 +215,15 @@ class ServiceCrudTest extends TestCase
         $service = Service::find($id);
         $this->assertEquals(12, $service->min_order_qty);
         $this->assertCount(3, $service->roster_fields);
-        $this->assertEquals('Jersey Number', $service->roster_fields[0]['label']);
+        $this->assertEquals('Department', $service->roster_fields[0]['label']);
         $this->assertEquals(['Chest', 'Length'], $service->size_chart_columns);
         $this->assertCount(2, $service->size_chart_rows);
+
+        // SUTURA covers sewing only: a printing detail is refused as a list column, with a reason the owner can act on.
+        $payload['name'] = 'Team Jerseys Two';
+        $payload['roster_fields'] = [['id' => 'r1', 'label' => 'Jersey Number', 'type' => 'number', 'required' => true]];
+        $this->actingAs($this->user)->postJson("/api/v1/stores/{$this->store->id}/services", $payload)
+            ->assertStatus(422)->assertJsonValidationErrors(['roster_fields.0.label']);
     }
 
     public function test_turnaround_depends_allows_null_estimated_days(): void

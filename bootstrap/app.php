@@ -15,6 +15,23 @@ use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Symfony\Component\HttpKernel\Exception\MethodNotAllowedHttpException;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 
+// PHP 8.6 compatibility (Homebrew moved this machine to PHP 8.6 on 2026-11-29). Remove once Laravel supports 8.6:
+//  - Notices like "spl_object_hash() is deprecated" were printed into the API's JSON, so the app could not read
+//    any response ("No Internet"). Early ones are not reported; later ones are logged by Laravel, never printed.
+//  - Every Laravel session handler "is missing the create_sid() / validateId() method which will be required in
+//    PHP 9.0": an E_WARNING that Laravel turns into a 500. The handlers are declared here once, quietly.
+if (PHP_VERSION_ID >= 80600) {
+    error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
+    // A web request never prints PHP notices into its body: a notice raised while Laravel is already logging one
+    // (spl_object_hash in the container) went to PHP's own handler and broke the JSON. They still reach the logs.
+    if (PHP_SAPI !== 'cli') {
+        ini_set('display_errors', '0');
+    }
+    foreach (['Array', 'CacheBased', 'Cookie', 'Database', 'File', 'Null'] as $handler) {
+        @class_exists("Illuminate\\Session\\{$handler}SessionHandler");
+    }
+}
+
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
         web: __DIR__.'/../routes/web.php',

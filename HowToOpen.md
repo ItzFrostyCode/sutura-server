@@ -1,6 +1,54 @@
 # How to Open SUTURA (Windows and macOS)
 
-Daily steps after the one-time setup. You need **two terminals**: one for the backend (`sutura-server`) and one for the frontend (`sutura-client`). Keep both open while you use the system.
+You need **two terminals**: **Terminal 1** for the backend (`sutura-server`) and **Terminal 2** for the frontend (`sutura-client`). Keep both open while you use the system.
+
+## Direct Copy-Paste (Works From Any Folder — macOS)
+
+Copy and paste directly into your terminal, no matter what folder you are currently in:
+
+**Terminal 1 — Server (`http://127.0.0.1:8000`):**
+
+```bash
+cd "/Users/joshuawaymanarabejo/Documents/Projects/Websites/Sutura-Tailoring-Tracking-System/Joshua/sutura-server" && brew services start mysql@8.4 >/dev/null 2>&1; php artisan serve --host=127.0.0.1 --port=8000
+```
+
+**Terminal 2 — Client (`http://localhost:3000`):**
+
+```bash
+cd "/Users/joshuawaymanarabejo/Documents/Projects/Websites/Sutura-Tailoring-Tracking-System/Joshua/sutura-client" && NEXT_PUBLIC_API_URL=http://127.0.0.1:8000/api/v1 npm run dev
+```
+
+Then open **http://localhost:3000** in your browser.
+
+> **To stop:** Press `Ctrl + C` in both terminals (MySQL can stay running).
+
+### Direct Copy-Paste — If Port 8000 Is Busy (Use Port 8001)
+
+Also set `APP_URL=http://localhost:8001` in `sutura-server/.env` if you switch to `8001`, otherwise uploaded pictures won't show.
+
+**Terminal 1 — Server (`8001`):**
+
+```bash
+cd "/Users/joshuawaymanarabejo/Documents/Projects/Websites/Sutura-Tailoring-Tracking-System/Joshua/sutura-server" && brew services start mysql@8.4 >/dev/null 2>&1; php artisan serve --host=127.0.0.1 --port=8001
+```
+
+**Terminal 2 — Client (`3000` → `8001`):**
+
+```bash
+cd "/Users/joshuawaymanarabejo/Documents/Projects/Websites/Sutura-Tailoring-Tracking-System/Joshua/sutura-client" && NEXT_PUBLIC_API_URL=http://127.0.0.1:8001/api/v1 npm run dev
+```
+
+### Quick Start (One Terminal Only — macOS)
+
+Starts MySQL, backend, frontend, and opens the browser in a single terminal (`Ctrl + C` stops both):
+
+```bash
+"/Users/joshuawaymanarabejo/Documents/Projects/Websites/Sutura-Tailoring-Tracking-System/Joshua/sutura-server/start-sutura.sh"
+```
+
+---
+
+## Reference
 
 | Part | Folder | Address |
 |---|---|---|
@@ -10,129 +58,55 @@ Daily steps after the one-time setup. You need **two terminals**: one for the ba
 
 New computer? Do the [one-time setup](#one-time-setup-new-computer) first.
 
-## Quick start (one command)
+## Windows (Other Computers)
 
-Both repos have a start script. It starts MySQL, the backend and the frontend, then opens the browser. `sutura-server` and `sutura-client` must be side by side in the same folder, with those exact folder names.
+**Quick start:** double-click `start-sutura.bat` (in `sutura-server` or `sutura-client`), or run `.\start-sutura.bat` in PowerShell. It opens two windows ("SUTURA Backend" and "SUTURA Frontend"). Close both windows to stop.
 
-**Windows:** double-click `start-sutura.bat` (in `sutura-server` or `sutura-client`), or run it in PowerShell:
+**Manual (PowerShell):**
 
-```powershell
-.\start-sutura.bat
-```
-
-It opens two windows, "SUTURA Backend" and "SUTURA Frontend". To stop SUTURA, close both windows.
-
-**macOS:**
-
-```bash
-cd path/to/sutura-server
-./start-sutura.sh
-```
-
-Everything runs in that one terminal. To stop SUTURA, press `Ctrl + C`.
-
-If the script doesn't work, use the manual steps below.
-
-## Windows (manual)
-
-**1. Start MySQL.** Open the XAMPP Control Panel and click **Start** on **MySQL**. Apache is not needed.
-
-**2. Start the backend (Terminal 1, PowerShell).**
+1. Open XAMPP Control Panel and click **Start** on **MySQL** (Apache is not needed).
+2. **Terminal 1 (Server):**
 
 ```powershell
-cd path\to\sutura-server
-php artisan serve --host=127.0.0.1 --port=8000
+cd path\to\sutura-server; php artisan serve --host=127.0.0.1 --port=8000
 ```
 
 If PowerShell says `php` is not recognized, use XAMPP's PHP:
 
 ```powershell
-& "C:\xampp\php\php.exe" artisan serve --host=127.0.0.1 --port=8000
+cd path\to\sutura-server; & "C:\xampp\php\php.exe" artisan serve --host=127.0.0.1 --port=8000
 ```
 
-**3. Start the frontend (Terminal 2, PowerShell).**
+3. **Terminal 2 (Client):**
 
 ```powershell
-cd path\to\sutura-client
-npm run dev
+cd path\to\sutura-client; $env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:8000/api/v1"; npm run dev
 ```
 
-**4. Open http://localhost:3000**
-
-## macOS (manual)
-
-**1. Start MySQL (Homebrew).**
-
-```bash
-brew services start mysql@8.4
-```
-
-It stays on after a restart. To check, run `brew services list`; `mysql@8.4` should say `started`.
-
-**2. Start the backend (Terminal 1).**
-
-```bash
-cd path/to/sutura-server
-php artisan serve --host=127.0.0.1 --port=8000
-```
-
-**3. Start the frontend (Terminal 2).**
-
-```bash
-cd path/to/sutura-client
-npm run dev
-```
-
-**4. Open http://localhost:3000**
-
-## If port 8000 is busy
-
-Run the backend on `8001` and point the frontend to it. Also set `APP_URL=http://localhost:8001` in `sutura-server/.env`, or uploaded pictures won't show.
-
-**Windows**
-
-```powershell
-# Terminal 1
-php artisan serve --host=127.0.0.1 --port=8001
-
-# Terminal 2
-$env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:8001/api/v1"
-npm run dev
-```
-
-**macOS**
-
-```bash
-# Terminal 1
-php artisan serve --host=127.0.0.1 --port=8001
-
-# Terminal 2
-NEXT_PUBLIC_API_URL=http://127.0.0.1:8001/api/v1 npm run dev
-```
-
-## To stop
-
-Press `Ctrl + C` in both terminals. MySQL can stay running.
+4. Open **http://localhost:3000** (if using port `8001`, change `8000` to `8001` in both commands and in `sutura-server\.env` `APP_URL`).
 
 ## After `git pull`
 
-```bash
-# sutura-server
-composer install
-php artisan migrate
+**Terminal 1 (Server):**
 
-# sutura-client
-npm install
+```bash
+cd "/Users/joshuawaymanarabejo/Documents/Projects/Websites/Sutura-Tailoring-Tracking-System/Joshua/sutura-server" && composer install && php artisan migrate
+```
+
+**Terminal 2 (Client):**
+
+```bash
+cd "/Users/joshuawaymanarabejo/Documents/Projects/Websites/Sutura-Tailoring-Tracking-System/Joshua/sutura-client" && npm install
 ```
 
 > **Warning:** `php artisan migrate:fresh` and `php artisan db:seed` delete the data in the database. Back it up first with `mysqldump`. Before `php artisan test`, run `php artisan config:clear` so the tests don't use the real database.
 
-## Common problems
+## Common Problems
 
 | Problem | Fix |
 |---|---|
 | Login says "Network Error" or pages don't load data | Terminal 1 (backend) is not running, or its port doesn't match `NEXT_PUBLIC_API_URL`. |
-| `SQLSTATE[HY000] [2002] Connection refused` | MySQL is not started (XAMPP on Windows, `brew services start mysql@8.4` on macOS). |
+| `SQLSTATE[HY000] [2002] Connection refused` | MySQL is not started (`brew services start mysql@8.4` on macOS, XAMPP on Windows). |
 | `Unknown database` | The database in `DB_DATABASE` (`sutura-server/.env`) doesn't exist. Create it in MySQL. The default name is `sutura`. |
 | Pictures don't show | Run `php artisan storage:link` once in `sutura-server`, and check that `APP_URL` uses the backend's port. |
 | `php` is not recognized (Windows) | Use `& "C:\xampp\php\php.exe"` or add `C:\xampp\php` to PATH. |
@@ -148,7 +122,7 @@ Requirements: PHP 8.2+, Composer, Node.js 20.9+, MySQL 8.
 
 ```bash
 # Backend
-cd path/to/sutura-server
+cd "/Users/joshuawaymanarabejo/Documents/Projects/Websites/Sutura-Tailoring-Tracking-System/Joshua/sutura-server"
 composer install
 cp .env.example .env
 php artisan key:generate
@@ -157,7 +131,7 @@ php artisan migrate --seed
 php artisan storage:link
 
 # Frontend
-cd path/to/sutura-client
+cd "/Users/joshuawaymanarabejo/Documents/Projects/Websites/Sutura-Tailoring-Tracking-System/Joshua/sutura-client"
 npm install
 ```
 

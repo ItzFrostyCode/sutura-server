@@ -3,6 +3,7 @@
 namespace App\Support;
 
 use App\Models\JobOrder;
+use App\Models\JobOrderItem;
 use App\Models\OrderCorrection;
 
 /**
@@ -57,9 +58,38 @@ final class OrderReadiness
         return $required <= 0 || self::paidSoFar($job) + 0.005 >= $required;
     }
 
-    /** Something to verify exists: a saved measurement, a standard size, or a size for every person on a group order. */
+    /** Something to verify exists: a saved measurement, a standard size, or a size/measurement for every garment line on a group order. */
     public static function measurementsRecorded(JobOrder $job): bool
     {
+        if ($job->uses_normalized_items && $job->orderItems()->exists()) {
+            $incomplete = $job->orderItems()
+                ->where(function ($outer) {
+                    $outer->where(function ($q) {
+                        $q->where('sizing_method', JobOrderItem::SIZING_STANDARD)
+                            ->where(function ($s) {
+                                $s->whereNull('standard_size')->orWhere('standard_size', '');
+                            });
+                    })->orWhere(function ($q) {
+                        $q->where('sizing_method', JobOrderItem::SIZING_STANDARD)
+                            ->where('garment_part', JobOrderItem::PART_BOTH)
+                            ->where(function ($s) {
+                                $s->whereNull('standard_size_bottom')->orWhere('standard_size_bottom', '');
+                            });
+                    })->orWhere(function ($q) {
+                        $q->where('sizing_method', JobOrderItem::SIZING_CUSTOM)
+                            ->whereNull('measurement_id')
+                            ->whereNull('measurement_snapshot');
+                    })->orWhere(function ($q) {
+                        $q->where('sizing_method', JobOrderItem::SIZING_SAVED)
+                            ->whereNull('measurement_id')
+                            ->whereNull('measurement_snapshot');
+                    });
+                })
+                ->exists();
+
+            return ! $incomplete;
+        }
+
         $data = (array) $job->custom_order_data;
         $roster = $data['team_roster'] ?? null;
         if (is_array($roster) && count($roster) > 0) {

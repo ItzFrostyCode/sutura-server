@@ -85,7 +85,27 @@ class RoleLockdownTest extends TestCase
             'store_id' => $this->store->id, 'store_branch_id' => $branch->id, 'customer_id' => $this->customer->id,
             'service_id' => $this->service->id, 'order_number' => 'JO-'.random_int(10000, 99999),
             'total_amount' => 5000, 'balance' => 5000, 'status' => $status,
+            // Plain staff work only on the orders assigned to them (team lead's rule).
+            'assigned_staff_id' => $this->staffA->id,
         ]);
+    }
+
+    public function test_staff_see_and_open_only_the_orders_assigned_to_them(): void
+    {
+        $mine = $this->job($this->branchA);
+        $other = $this->job($this->branchA);
+        $other->update(['assigned_staff_id' => null, 'assigned_to' => null]);
+
+        $ids = collect($this->actingAs($this->staffA)->getJson($this->url('/jobs?per_page=100'))->assertOk()->json('data.data'))->pluck('id');
+        $this->assertTrue($ids->contains($mine->id));
+        $this->assertFalse($ids->contains($other->id), 'An order assigned to no one (or someone else) is not listed for staff');
+
+        $this->actingAs($this->staffA)->getJson($this->url("/jobs/{$other->id}"))->assertStatus(403);
+        $this->actingAs($this->staffA)->putJson($this->url("/jobs/{$other->id}"), ['notes' => 'x'])->assertStatus(403);
+
+        // The branch manager still sees both.
+        $all = collect($this->actingAs($this->manager)->getJson($this->url('/jobs?per_page=100'))->assertOk()->json('data.data'))->pluck('id');
+        $this->assertTrue($all->contains($other->id));
     }
 
     private function url(string $path): string
@@ -188,17 +208,20 @@ class RoleLockdownTest extends TestCase
         $this->assertStringContainsString($mine->order_number, $list->getContent());
     }
 
-    public function test_branch_manager_cannot_write_services_or_designs_but_can_read_them(): void
+    public function test_branch_manager_can_write_services_and_designs(): void
     {
+        // Team lead's rule: the dashboard shows Services and Catalog Designs to a branch manager and lets them edit,
+        // so neither the route group nor StoreServiceRequest::authorize() refuses them (an invalid body is a 422).
         $payload = ['name' => 'New Service', 'service_category' => 'custom_tailoring'];
 
-        $this->actingAs($this->manager)->postJson($this->url('/services'), $payload)->assertStatus(403);
-        $this->actingAs($this->manager)->putJson($this->url("/services/{$this->service->id}"), $payload)->assertStatus(403);
-        $this->actingAs($this->manager)->deleteJson($this->url("/services/{$this->service->id}"))->assertStatus(403);
-        $this->actingAs($this->manager)->postJson($this->url('/catalog'), ['name' => 'Design'])->assertStatus(403);
+        $this->assertNotSame(403, $this->actingAs($this->manager)->postJson($this->url('/services'), $payload)->status());
+        $this->assertNotSame(403, $this->actingAs($this->manager)->putJson($this->url("/services/{$this->service->id}"), $payload)->status());
+        $catalog = $this->actingAs($this->manager)->postJson($this->url('/catalog'), ['name' => 'Design']);
+        // Catalog designs are a Pro feature; a role refusal would not carry the plan code.
+        $this->assertTrue($catalog->status() !== 403 || $catalog->json('code') === 'plan_required');
 
         $this->actingAs($this->manager)->getJson($this->url('/services'))->assertOk();
-        $this->assertNotNull($this->service->fresh());
+        $this->actingAs($this->manager)->deleteJson($this->url("/services/{$this->service->id}"))->assertOk();
     }
 
     public function test_branch_manager_cannot_create_a_branch_manager(): void

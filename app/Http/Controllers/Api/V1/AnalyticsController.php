@@ -67,10 +67,13 @@ class AnalyticsController extends Controller
                 store_branch_id,
                 COUNT(*) as total_jobs,
                 SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed_jobs,
+                SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled_jobs,
                 COALESCE(SUM(total_amount), 0) as sum_total_amount,
                 COALESCE(SUM(balance), 0) as sum_balance,
                 COALESCE(SUM(CASE WHEN status NOT IN ('cancelled', 'rejected', 'pending') THEN balance ELSE 0 END), 0) as sum_owed,
-                COALESCE(SUM(discount_amount), 0) as sum_discount_amount
+                COALESCE(SUM(discount_amount), 0) as sum_discount_amount,
+                COALESCE(SUM(CASE WHEN status = 'completed' THEN total_amount - discount_amount ELSE 0 END), 0) as completed_sales,
+                COALESCE(SUM(CASE WHEN status = 'cancelled' AND (CASE WHEN total_amount - balance - discount_amount > 0 THEN 1 ELSE 0 END) = 1 THEN 1 ELSE 0 END), 0) as paid_cancellations
             ")
             ->groupBy('store_branch_id')
             ->get()
@@ -122,11 +125,31 @@ class AnalyticsController extends Controller
             ->get()
             ->keyBy(fn ($item) => $item->store_branch_id ? (string) $item->store_branch_id : 'null');
 
+        $successfulPayments = Payment::whereNull('payments.rejected_at')
+            ->whereNotNull('payments.verified_at')
+            ->join('job_orders', 'payments.job_order_id', '=', 'job_orders.id')
+            ->where('job_orders.store_id', $store->id)
+            ->when($startDate && $endDate, fn ($q) => $q->whereBetween('payments.created_at', [$startDate.' 00:00:00', $endDate.' 23:59:59']))
+            ->selectRaw('job_orders.store_branch_id, COALESCE(SUM(payments.amount), 0) as collected_amount')
+            ->groupBy('job_orders.store_branch_id')
+            ->get()
+            ->keyBy(fn ($item) => $item->store_branch_id ? (string) $item->store_branch_id : 'null');
+
+        $issuedRefunds = \App\Models\OrderRefund::join('job_orders', 'order_refunds.job_order_id', '=', 'job_orders.id')
+            ->where('job_orders.store_id', $store->id)
+            ->whereNotNull('order_refunds.refunded_at')
+            ->when($startDate && $endDate, fn ($q) => $q->whereBetween('order_refunds.refunded_at', [$startDate.' 00:00:00', $endDate.' 23:59:59']))
+            ->selectRaw('job_orders.store_branch_id, COALESCE(SUM(order_refunds.approved_amount), 0) as refund_amount')
+            ->groupBy('job_orders.store_branch_id')
+            ->get()
+            ->keyBy(fn ($item) => $item->store_branch_id ? (string) $item->store_branch_id : 'null');
+
         $branches = $store->branches()->orderByDesc('is_main')->get();
 
         $buildRow = function (?int $branchId, string $name, bool $isMain) use (
             $branchJobStats, $branchAppointmentStats, $branchCatalogStats,
-            $staffCounts, $rejectedPayments, $forfeitedPayments
+            $staffCounts, $rejectedPayments, $forfeitedPayments,
+            $successfulPayments, $issuedRefunds
         ) {
             $key = $branchId ? (string) $branchId : 'null';
             $jobStat = $branchJobStats->get($key);
@@ -140,6 +163,12 @@ class AnalyticsController extends Controller
             $catStat = $branchCatalogStats->get($key);
             $rejStat = $rejectedPayments->get($key);
             $forfStat = $forfeitedPayments->get($key);
+            $paymentStat = $successfulPayments->get($key);
+            $refundStat = $issuedRefunds->get($key);
+            $collected = (float) ($paymentStat->collected_amount ?? 0);
+            $refunds = (float) ($refundStat->refund_amount ?? 0);
+            $cancelledJobs = (int) ($jobStat->cancelled_jobs ?? 0);
+            $paidCancelled = (int) ($jobStat->paid_cancellations ?? 0);
 
             return [
                 'branch_id' => $branchId,
@@ -148,7 +177,15 @@ class AnalyticsController extends Controller
                 'total_jobs' => $totalJobs,
                 'completed_jobs' => $completedJobs,
                 'completion_rate' => $totalJobs > 0 ? round(($completedJobs / $totalJobs) * 100, 1) : 0,
-                'total_revenue' => max(0.0, $sumTotal - $sumBal - $sumDisc),
+                'cancelled_jobs' => $cancelledJobs,
+                'paid_cancellations' => $paidCancelled,
+                'unpaid_cancellations' => max(0, $cancelledJobs - $paidCancelled),
+                'completed_sales' => max(0.0, (float) ($jobStat->completed_sales ?? 0)),
+                'total_revenue' => max(0.0, (float) ($jobStat->completed_sales ?? 0)),
+                'successful_payments_collected' => $collected,
+                'total_refunds_issued' => $refunds,
+                'net_cash_collected' => round($collected - $refunds, 2),
+                'retained_cancellation_amount' => max(0.0, (float) ($forfStat->forfeited_amount ?? 0)),
                 // Owed = accepted orders only (not cancelled/declined, not still waiting for approval).
                 'total_outstanding_balance' => (float) ($jobStat->sum_owed ?? 0),
                 'total_appointments' => (int) ($apptStat->total_appointments ?? 0),

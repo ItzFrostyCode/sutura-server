@@ -231,12 +231,18 @@ class AppointmentTest extends TestCase
             ->assertStatus(201);
     }
 
-    public function test_walkin_not_allowed_to_be_fitting_or_pickup()
+    public function test_shop_can_schedule_a_fitting_or_pickup()
     {
+        // Team lead's rule: the shop's Schedule Appointment form offers every type, and it sends no kind.
         $who = User::factory()->create();
-        foreach (['fitting', 'pickup'] as $type) {
-            $this->actingAs($this->user)->postJson("/api/v1/stores/{$this->store->id}/appointments", $this->walkInPayload($who, ['appointment_type' => $type]))
-                ->assertStatus(422);
+        foreach (['fitting' => 2, 'pickup' => 3] as $type => $days) {
+            $r = $this->actingAs($this->user)->postJson("/api/v1/stores/{$this->store->id}/appointments", [
+                'customer_id' => $who->id,
+                'appointment_type' => $type,
+                'scheduled_at' => now()->addDays($days)->setTime(10, 0)->format('Y-m-d H:i:s'),
+            ])->assertStatus(201);
+            $this->assertSame($type, Appointment::findOrFail($r->json('data.id'))->appointment_type);
+            $this->assertSame('shop', Appointment::findOrFail($r->json('data.id'))->kind);
         }
     }
 

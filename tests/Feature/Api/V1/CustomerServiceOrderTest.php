@@ -29,6 +29,7 @@ class CustomerServiceOrderTest extends TestCase
     protected Store $store;
     protected User $customer;
     protected Service $service;
+    protected PaymentMethod $gcash;
     protected StoreBranch $branch;
 
     protected function setUp(): void
@@ -72,6 +73,15 @@ class CustomerServiceOrderTest extends TestCase
             'payment_policy' => 'deposit',
             'payment_policy_percent' => 50,
         ]);
+
+        // Online orders are paid when ordering, by GCash with the receipt (team lead's rule, 2026-11-29).
+        $this->gcash = PaymentMethod::create([
+            'store_id' => $this->store->id,
+            'kind' => 'gcash',
+            'name' => 'GCash',
+            'account_name' => 'Shop',
+            'account_number' => '09171234567',
+        ]);
     }
 
     private function payload(array $overrides = []): array
@@ -85,6 +95,8 @@ class CustomerServiceOrderTest extends TestCase
             'quantity' => 1,
             'material_source' => 'store_supplied',
             'payment_term' => 'downpayment',
+            'payment_method_id' => $this->gcash->id,
+            'payment_receipt' => 'receipts/gcash-receipt.png',
         ], $overrides);
     }
 
@@ -141,10 +153,12 @@ class CustomerServiceOrderTest extends TestCase
 
     public function test_the_contact_number_must_be_eleven_digits_starting_with_09(): void
     {
-        foreach (['0917123456', '9171234567', '+639171234567', '08171234567', '091712345678'] as $bad) {
+        foreach (['0917123456', '08171234567', '091712345678', 'abc'] as $bad) {
             $this->order(['contact_phone' => $bad])->assertStatus(422)->assertJsonValidationErrors('contact_phone');
         }
-        $this->order(['contact_phone' => '09171234567'])->assertStatus(201);
+        foreach (['09171234567', '639171234567', '+639171234567', '9171234567'] as $valid) {
+            $this->order(['contact_phone' => $valid])->assertStatus(201);
+        }
     }
 
     public function test_rush_adds_the_shops_rush_percent_to_the_total_and_the_deposit(): void
@@ -376,10 +390,12 @@ class CustomerServiceOrderTest extends TestCase
 
     public function test_no_body_measurements_does_not_mean_no_service_information(): void
     {
-        $this->service->update(['measurement_requirement' => 'none', 'custom_fields' => [['label' => 'Which button?', 'type' => 'text', 'required' => true]]]);
+        // The customer's own material is sent below, so this service takes it (2026-12-01: only a service tagged
+        // "Client-Supplied Fabric / Labor Only", or with an own-fabric deduction, may get the customer's material).
+        $this->service->update(['measurement_requirement' => 'none', 'capabilities' => ['labor_only'], 'custom_fields' => [['label' => 'Which button?', 'type' => 'text', 'required' => true]]]);
 
         // The service's own questions are still required...
-        $this->order(['measure_area' => null])->assertStatus(422)->assertJsonPath('errors.answers.0', 'Some required questions are unanswered.');
+        $this->order(['measure_area' => null, 'material_source' => 'customer_supplied'])->assertStatus(422)->assertJsonPath('errors.answers.0', 'Some required questions are unanswered.');
 
         // ...and the details, photos and fabric still travel with the order.
         $r = $this->order([
@@ -413,14 +429,16 @@ class CustomerServiceOrderTest extends TestCase
 
     public function test_typed_measurements_only_keep_the_points_of_the_part_that_is_covered(): void
     {
-        $r = $this->order(['measure_area' => 'top', 'individual_measurements' => ['unit' => 'cm', 'chest' => 96, 'waist' => 80]])->assertStatus(201);
+        // 2026-12-01: the waist is a top measurement too (the team lead's TOP list and MeasurementTemplates), so the point
+        // of the other part used here is the inseam, which a top never keeps.
+        $r = $this->order(['measure_area' => 'top', 'individual_measurements' => ['unit' => 'cm', 'chest' => 96, 'inseam' => 80]])->assertStatus(201);
         $job = JobOrder::findOrFail($r->json('data.id'));
-        $this->assertSame(['unit' => 'cm', 'chest' => '96'], $job->custom_order_data['individual_measurements'], 'The waist belongs to the bottom');
+        $this->assertSame(['unit' => 'cm', 'chest' => '96'], $job->custom_order_data['individual_measurements'], 'The inseam belongs to the bottom');
 
         // The profile remembers the part and the unit, so a centimetre profile is never read as inches.
         $profile = Measurement::findOrFail($job->measurement_id);
-        $this->assertSame('top', $profile->metrics['_area']);
-        $this->assertSame('cm', $profile->metrics['_unit']);
+        $this->assertSame('top', $profile->metrics['garment']);
+        $this->assertSame('cm', $profile->metrics['unit']);
     }
 
     /** A group order: one row per person; the size counts come from the rows. */
@@ -682,45 +700,61 @@ class CustomerServiceOrderTest extends TestCase
         )->assertStatus(422);
     }
 
-    public function test_a_request_asks_for_no_payment_even_when_the_shop_has_a_gcash_account(): void
+    public function test_the_deposit_is_paid_by_gcash_when_ordering(): void
     {
-        PaymentMethod::create([
-            'store_id' => $this->store->id,
-            'kind' => 'gcash',
-            'name' => 'GCash',
-            'account_name' => 'Shop',
-            'account_number' => '09171234567',
-        ]);
-
-        // No GCash account picked and no receipt: the request still goes through, nothing is owed yet.
+        // The deposit (50% of 1,000) is sent with the order and waits for the shop's check.
         $response = $this->actingAs($this->customer)->postJson(
             "/api/v1/stores/{$this->store->slug}/service-orders",
-            $this->payload(),
+            $this->payload(['payment_reference' => 'REF123']),
         );
         $response->assertStatus(201);
 
         $job = JobOrder::findOrFail($response->json('data.id'));
-        $this->assertSame(0, $job->payments()->count(), 'Nothing is paid with a request');
-        $this->assertSame('pending', $job->status);
+        $payment = $job->payments()->firstOrFail();
+        $this->assertSame(500.0, (float) $payment->amount);
+        $this->assertSame('gcash', $payment->payment_method);
+        $this->assertSame($this->gcash->id, $payment->payment_method_id);
+        $this->assertSame('REF123', $payment->reference);
+        $this->assertNull($payment->verified_at, 'Pending until the shop verifies the receipt');
+        // A pending GCash payment never touches the balance.
         $this->assertSame('unpaid', $job->payment_status);
         $this->assertSame((float) $job->total_amount, (float) $job->balance);
-        $this->assertSame('downpayment', $job->custom_order_data['payment_term'] ?? null, 'The preferred term is kept as a note');
 
-        // A receipt sent anyway (an older client) is ignored, not recorded.
-        $again = $this->actingAs($this->customer)->postJson(
-            "/api/v1/stores/{$this->store->slug}/service-orders",
-            $this->payload(['payment_method_id' => 1, 'payment_receipt' => 'gcash-receipt.png']),
-        );
-        $again->assertStatus(201);
-        $this->assertSame(0, Payment::where('job_order_id', $again->json('data.id'))->count());
+        // The shop's rule decides what is paid (2026-11-30): asking to pay in full on a 50% deposit service still pays the deposit.
+        $full = $this->order(['payment_term' => 'full'])->assertStatus(201);
+        $this->assertSame(500.0, (float) Payment::where('job_order_id', $full->json('data.id'))->value('amount'));
 
-        // The deposit is paid later from My Orders, after the shop has quoted and the customer has accepted; the start gates stand.
-        $blockers = array_column(OrderReadiness::startBlockers($job->fresh()), 'key');
-        $this->assertContains('authorization', $blockers);
-        $this->assertContains('measurements', $blockers, 'This service needs shop measurements, and none are signed off yet');
+        // No receipt, or no account picked: refused.
+        $this->order(['payment_receipt' => null])->assertStatus(422)->assertJsonPath('errors.payment_receipt.0', 'Upload your GCash receipt.');
+        $this->order(['payment_method_id' => null])->assertStatus(422)->assertJsonPath('errors.payment_method_id.0', 'Choose the GCash account.');
     }
 
-    public function test_a_trusted_customer_needs_no_upfront_payment(): void
+    public function test_an_order_cannot_be_placed_when_the_shop_has_no_gcash_account(): void
+    {
+        $this->gcash->update(['is_active' => false]);
+        $this->order()->assertStatus(422)->assertJsonPath('errors.payment_method_id.0', 'This shop has no GCash account yet.');
+    }
+
+    public function test_online_orders_require_shop_gcash_even_when_nothing_is_due_up_front(): void
+    {
+        $this->service->update(['base_price' => 0]);
+        $this->gcash->update(['is_active' => false]);
+
+        $this->order(['payment_method_id' => null, 'payment_receipt' => null])
+            ->assertStatus(422)
+            ->assertJsonPath('errors.payment_method_id.0', 'This shop has no GCash account yet.');
+    }
+
+    public function test_no_up_front_payment_order_needs_no_customer_payment_submission_when_gcash_is_configured(): void
+    {
+        $this->service->update(['base_price' => 0]);
+
+        $response = $this->order(['payment_method_id' => null, 'payment_receipt' => null])->assertCreated();
+
+        $this->assertSame(0, Payment::where('job_order_id', $response->json('data.id'))->count());
+    }
+
+    public function test_a_trusted_customer_order_keeps_the_trusted_snapshot(): void
     {
         $this->store->customers()->syncWithoutDetaching([$this->customer->id => [
             'is_trusted' => true,
@@ -736,14 +770,14 @@ class CustomerServiceOrderTest extends TestCase
             'account_number' => '09171234567',
         ]);
 
-        // A trusted customer pays at pick-up, so the order goes through with no receipt at all.
+        // Still at least half before production (see the test below), so the deposit is paid when ordering too.
         $response = $this->actingAs($this->customer)->postJson(
             "/api/v1/stores/{$this->store->slug}/service-orders",
             $this->payload(),
         );
 
         $response->assertStatus(201);
-        $this->assertSame(0, Payment::where('job_order_id', $response->json('data.id'))->count());
+        $this->assertSame(1, Payment::where('job_order_id', $response->json('data.id'))->count());
         $this->assertSame('none', JobOrder::find($response->json('data.id'))->payment_policy, 'The trusted-customer rule must snapshot on the order');
     }
 
@@ -857,10 +891,10 @@ class CustomerServiceOrderTest extends TestCase
             "/api/v1/stores/{$this->store->id}/customers/{$this->customer->id}/measurements",
         )->assertStatus(403);
 
-        // The owner sees the customer's own profiles.
+        // The owner sees the customer's own profiles: the shirt one, and the "Body measurements" made from it.
         $this->actingAs($this->owner)->getJson(
             "/api/v1/stores/{$this->store->id}/customers/{$this->customer->id}/measurements",
-        )->assertStatus(200)->assertJsonCount(1, 'data');
+        )->assertStatus(200)->assertJsonCount(2, 'data');
 
         // And nothing is reachable for someone who is not this shop's customer.
         $this->actingAs($this->owner)->getJson(
@@ -883,8 +917,9 @@ class CustomerServiceOrderTest extends TestCase
         ]);
         $this->assertNull($job->measurement_id);
 
+        // The order's profile, and the "Body measurements" profile its chest went to.
         $this->actingAs($this->customer)->getJson('/api/v1/my-measurements')
-            ->assertStatus(200)->assertJsonCount(1, 'data');
+            ->assertStatus(200)->assertJsonCount(2, 'data')->assertJsonFragment(['profile_name' => 'Body measurements']);
 
         $this->assertDatabaseHas('measurements', [
             'store_id' => $this->store->id,
@@ -892,5 +927,120 @@ class CustomerServiceOrderTest extends TestCase
             'source' => 'store_owner',
         ]);
         $this->assertNotNull($job->fresh()->measurement_id);
+    }
+
+    // Service-based measurements and add-ons (2026-11-29) ───────────────────────────────────────────────────────────
+
+    private function configure(array $config, array $extra = []): void
+    {
+        $this->service->update(['measurement_config' => $config] + $extra);
+    }
+
+    public function test_the_owner_saves_a_measurement_config_and_add_ons_on_the_service(): void
+    {
+        $url = "/api/v1/stores/{$this->store->id}/services/{$this->service->id}";
+        $base = ['name' => 'Bespoke Shirt', 'service_category' => 'custom_tailoring'];
+
+        $this->actingAs($this->owner)->putJson($url, $base + [
+            'measurement_config' => ['profile' => 'top', 'fields' => ['chest' => 'required', 'sleeve' => 'optional', 'bogus' => 'required'], 'sizing' => ['custom']],
+        ])->assertStatus(422)->assertJsonValidationErrors('measurement_config');
+
+        $this->actingAs($this->owner)->putJson($url, $base + [
+            'measurement_config' => ['profile' => 'top', 'fields' => ['chest' => 'required', 'sleeve' => 'optional'], 'sizing' => ['custom', 'standard'], 'sleeve_styles' => ['short', 'full']],
+            'add_ons' => [['label' => 'Lining', 'amount' => 200]],
+        ])->assertOk();
+
+        $saved = $this->service->fresh();
+        $this->assertSame(['chest' => 'required', 'sleeve' => 'optional'], $saved->measurement_config['fields']);
+        $this->assertSame(['short', 'full'], $saved->measurement_config['sleeve_styles']);
+        $this->assertSame([['label' => 'Lining', 'amount' => 200]], $saved->add_ons);
+
+        // Customers read the same settings from the shop page.
+        $public = collect($this->getJson("/api/v1/public/stores/{$this->store->slug}/services")->json('data'))->firstWhere('id', $this->service->id);
+        $this->assertSame('top', $public['measurement_config']['profile']);
+        $this->assertSame('Lining', $public['add_ons'][0]['label']);
+    }
+
+    public function test_the_service_decides_the_measurements_not_the_customer(): void
+    {
+        $this->configure(['profile' => 'bottom', 'fields' => ['waist' => 'required', 'hips' => 'required', 'inseam' => 'optional'], 'sizing' => ['custom'], 'sleeve_styles' => []]);
+
+        // A required measurement left out is refused.
+        $this->order(['measurement_source' => 'own', 'measure_area' => 'top', 'individual_measurements' => ['unit' => 'in', 'waist' => 32]])
+            ->assertStatus(422)->assertJsonValidationErrors('individual_measurements.hips');
+
+        // Top fields are never kept on a bottom service, and the part is the service's, whatever the form sent.
+        $r = $this->order(['measurement_source' => 'own', 'measure_area' => 'top', 'individual_measurements' => ['unit' => 'in', 'waist' => 32, 'hips' => 40, 'chest' => 38]])->assertStatus(201);
+        $job = JobOrder::findOrFail($r->json('data.id'));
+        $this->assertSame(['unit' => 'in', 'waist' => '32', 'hips' => '40'], $job->custom_order_data['individual_measurements']);
+        $this->assertSame('bottom', $job->custom_order_data['measure_area']);
+        $this->assertSame('bottom', $job->custom_order_data['measurement_config']['profile']);
+
+        // Editing the service later never changes what the order was placed under.
+        $this->configure(['profile' => 'top', 'fields' => ['chest' => 'required'], 'sizing' => ['custom'], 'sleeve_styles' => []]);
+        $this->assertSame('bottom', $job->fresh()->custom_order_data['measurement_config']['profile']);
+    }
+
+    public function test_only_the_sizing_ways_the_shop_offers_are_taken(): void
+    {
+        $this->configure(['profile' => 'top', 'fields' => ['chest' => 'required'], 'sizing' => ['custom'], 'sleeve_styles' => ['short', 'full']]);
+        $this->order(['measurement_source' => 'standard', 'size' => 'M'])->assertStatus(422)->assertJsonValidationErrors('measurement_source');
+        $this->order(['measurement_source' => 'own', 'individual_measurements' => ['unit' => 'in', 'chest' => 38], 'sleeve_style' => 'elbow'])
+            ->assertStatus(422)->assertJsonValidationErrors('sleeve_style');
+        $r = $this->order(['measurement_source' => 'own', 'individual_measurements' => ['unit' => 'in', 'chest' => 38], 'sleeve_style' => 'short'])->assertStatus(201);
+        $this->assertSame('Short sleeve', JobOrder::findOrFail($r->json('data.id'))->custom_order_data['sleeve_style']);
+
+        $this->configure(['profile' => 'top', 'fields' => ['chest' => 'required'], 'sizing' => ['standard'], 'sleeve_styles' => []]);
+        $this->order(['measurement_source' => 'own', 'individual_measurements' => ['unit' => 'in', 'chest' => 38]])
+            ->assertStatus(422)->assertJsonValidationErrors('measurement_source');
+    }
+
+    public function test_the_saved_setting_wins_over_the_older_measurement_requirement(): void
+    {
+        // Set up before 2026-11-29 as "no body measurements" with a size chart; the shop now takes measurements instead.
+        $this->configure(
+            ['profile' => 'top', 'fields' => ['chest' => 'required'], 'sizing' => ['custom'], 'sleeve_styles' => []],
+            ['measurement_requirement' => 'none', 'size_chart_rows' => [['size' => '8', 'values' => ['28']]]],
+        );
+        $r = $this->order(['measurement_source' => 'own', 'individual_measurements' => ['unit' => 'in', 'chest' => 30]])->assertStatus(201);
+        $this->assertSame(['unit' => 'in', 'chest' => '30'], JobOrder::findOrFail($r->json('data.id'))->custom_order_data['individual_measurements']);
+    }
+
+    public function test_services_on_sale_come_first_in_search(): void
+    {
+        $this->travelTo(now()->addSecond());
+        $plain = Service::create(['store_id' => $this->store->id, 'name' => 'Newest, no sale', 'base_price' => 500]);
+        $ended = Service::create(['store_id' => $this->store->id, 'name' => 'Sale over', 'base_price' => 500, 'sale_percent' => 20, 'sale_ends_at' => now()->subDays(2)]);
+        $this->service->update(['sale_percent' => 10, 'sale_starts_at' => now()->subDay(), 'sale_ends_at' => now()->addDay()]);
+
+        $ids = collect($this->getJson('/api/v1/public/services?per_page=10')->assertOk()->json('data'))->pluck('id')->all();
+        $this->assertSame($this->service->id, $ids[0]);
+        $this->assertContains($plain->id, $ids);
+        $this->assertContains($ended->id, $ids);
+    }
+
+    public function test_add_ons_are_priced_on_the_server_for_every_piece(): void
+    {
+        $this->service->update(['add_ons' => [['label' => 'Lining', 'amount' => 200], ['label' => 'Embroidery', 'amount' => 150]]]);
+
+        $r = $this->order(['quantity' => 2, 'size' => 'M', 'add_ons' => ['Lining']])->assertStatus(201);
+        $job = JobOrder::findOrFail($r->json('data.id'));
+        $this->assertSame(2400.0, (float) $job->total_amount, '2 × 1,000 + 2 × 200');
+        $this->assertSame([['label' => 'Lining', 'amount' => 200]], $job->custom_order_data['add_on_items']);
+        $this->assertStringContainsString('Lining', $job->custom_order_data['add_ons']);
+        $this->assertSame(1200.0, (float) Payment::where('job_order_id', $job->id)->value('amount'), 'The deposit is half of the total with add-ons');
+
+        $this->order(['size' => 'M', 'add_ons' => ['Gold buttons']])->assertStatus(422)->assertJsonValidationErrors('add_ons');
+    }
+
+    public function test_a_combo_set_asks_for_what_all_its_services_ask_for(): void
+    {
+        $combined = \App\Support\MeasurementTemplates::combine([
+            ['profile' => 'top', 'fields' => ['chest' => 'required', 'waist' => 'optional'], 'sizing' => ['custom', 'standard'], 'sleeve_styles' => ['full']],
+            ['profile' => 'bottom', 'fields' => ['waist' => 'required', 'inseam' => 'required'], 'sizing' => ['custom'], 'sleeve_styles' => []],
+        ]);
+        $this->assertSame('top_bottom', $combined['profile']);
+        $this->assertSame('required', $combined['fields']['waist'], 'Required wins');
+        $this->assertSame(['custom'], $combined['sizing'], 'Only the ways every service allows');
     }
 }

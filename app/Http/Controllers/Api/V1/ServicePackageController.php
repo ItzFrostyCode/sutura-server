@@ -13,14 +13,19 @@ class ServicePackageController extends Controller
 {
     public function index(Store $store): JsonResponse
     {
-        $packages = $store->servicePackages()->with('services')
-            ->withCount('jobOrders')
+        $packages = $store->servicePackages()->with(['services', 'sizingResources'])
+            ->withCount(['jobOrders', 'reviews'])
+            ->withAvg('reviews', 'rating')
             ->withSum('jobOrders as job_revenue', 'total_amount')
             ->withSum('jobOrders as job_balance_sum', 'balance')
             ->withSum('jobOrders as job_discount_sum', 'discount_amount')
             ->get();
         // Same discount-aware formula as services and designs.
-        $packages->each(fn ($p) => $p->total_revenue = (float) $p->job_revenue - (float) $p->job_balance_sum - (float) $p->job_discount_sum);
+        $packages->each(function ($p) {
+            $p->total_revenue = (float) $p->job_revenue - (float) $p->job_balance_sum - (float) $p->job_discount_sum;
+            $p->reviews_avg_rating = $p->reviews_avg_rating !== null ? round((float) $p->reviews_avg_rating, 1) : null;
+            $this->attachPriceFields($p);
+        });
 
         return response()->json([
             'success' => true,
@@ -35,15 +40,17 @@ class ServicePackageController extends Controller
     {
         $packages = $store->servicePackages()
             ->where('is_active', true)
-            ->withCount('reviews')
+            ->withCount(['reviews', 'jobOrders'])
             ->withAvg('reviews', 'rating')
-            ->with('services:id,name,base_price')
+            ->with(['services:id,name,base_price,sale_price,sale_percent,sale_starts_at,sale_ends_at', 'sizingResources'])
             ->get(['id', 'store_id', 'name', 'description', 'service_category', 'image_url', 'bundle_price',
+                'sale_percent', 'sale_starts_at', 'sale_ends_at',
                 'measurement_requirement', 'fitting_requirement', 'payment_policy', 'payment_policy_percent'])
             ->each(function (ServicePackage $package) use ($store) {
                 $package->reviews_avg_rating = $package->reviews_avg_rating !== null
                     ? round((float) $package->reviews_avg_rating, 1)
                     : null;
+                $this->attachPriceFields($package);
                 // What ordering the set asks for (payment up front, fitting…), for the order form.
                 $package->order_requirements = \App\Support\OrderRequirements::resolve($store, [$package]);
             });
@@ -63,11 +70,18 @@ class ServicePackageController extends Controller
         $query = ServicePackage::query()
             ->where('is_active', true)
             ->whereHas('store', fn ($q) => $q->where('is_hidden', false)->where('status', 'approved'))
-            ->withCount('reviews')
+            ->withCount(['reviews', 'jobOrders'])
             ->withAvg('reviews', 'rating')
             ->with([
-                'services:id,name,base_price',
-                'store' => fn ($q) => $q->select('id', 'name', 'slug')->with(['branches' => fn ($b) => $b->live()->select('id', 'store_id', 'district', 'city')]),
+                'services:id,name,base_price,sale_price,sale_percent,sale_starts_at,sale_ends_at',
+                'store' => fn ($q) => $q
+                    ->select('id', 'name', 'slug', 'logo_path', 'banner_path', 'operating_hours', 'owner_id', 'is_featured')
+                    ->withCount('reviews')
+                    ->withAvg('reviews', 'rating')
+                    ->with([
+                        'owner:id,name',
+                        'branches' => fn ($b) => $b->live()->select('id', 'store_id', 'name', 'district', 'city', 'address', 'latitude', 'longitude', 'operating_hours'),
+                    ]),
             ]);
 
         if ($request->filled('q')) {
@@ -78,15 +92,27 @@ class ServicePackageController extends Controller
         if ($request->filled('service_category')) {
             $query->whereRaw('LOWER(service_category) = ?', [strtolower((string) $request->string('service_category'))]);
         }
+        if ($request->filled('min_rating')) {
+            $query->whereRaw('(SELECT AVG(r.rating) FROM service_package_reviews r WHERE r.service_package_id = service_packages.id) >= ?', [$request->float('min_rating')]);
+        }
         if ($request->filled('district')) {
             $district = $request->string('district')->toString();
             $query->whereHas('store.branches', fn ($b) => $b->where('district', $district)->live());
         }
         \App\Support\Psgc::applyLocationFilter($query, $request, 'store.branches');
 
-        $packages = $query->latest()->limit(24)->get(['id', 'store_id', 'name', 'description', 'service_category', 'image_url', 'bundle_price'])
+        $packages = $query->latest()->limit(24)->get([
+            'id', 'store_id', 'name', 'description', 'service_category', 'image_url', 'bundle_price',
+            'sale_percent', 'sale_starts_at', 'sale_ends_at',
+        ])
             ->each(function (ServicePackage $p) {
                 $p->reviews_avg_rating = $p->reviews_avg_rating !== null ? round((float) $p->reviews_avg_rating, 1) : null;
+                if ($p->relationLoaded('store') && $p->store) {
+                    $p->store->reviews_avg_rating = $p->store->reviews_avg_rating !== null
+                        ? round((float) $p->store->reviews_avg_rating, 1)
+                        : null;
+                }
+                $this->attachPriceFields($p);
             });
 
         return response()->json(['success' => true, 'data' => $packages]);
@@ -155,6 +181,59 @@ class ServicePackageController extends Controller
         $servicePackage->delete();
 
         return response()->json(['success' => true]);
+    }
+
+    public function setDiscount(Request $request, Store $store, ServicePackage $servicePackage): JsonResponse
+    {
+        if ($servicePackage->store_id !== $store->id) {
+            return response()->json(['success' => false, 'message' => "This package isn't part of your shop."], 403);
+        }
+
+        $validated = $request->validate([
+            'percent' => ['required', 'integer', 'min:1', 'max:90'],
+            'starts_on' => ['required', 'date_format:Y-m-d'],
+            'ends_on' => ['required', 'date_format:Y-m-d', 'after_or_equal:starts_on', 'after_or_equal:'.now('Asia/Manila')->toDateString()],
+        ], [
+            'ends_on.after_or_equal' => 'The end date must be today or later, and not before the start date.',
+        ]);
+
+        if ($servicePackage->baseBundlePrice() <= 0) {
+            return response()->json(['success' => false, 'message' => 'Set a price for this package before adding a discount.'], 422);
+        }
+
+        $servicePackage->update([
+            'sale_percent' => $validated['percent'],
+            'sale_starts_at' => $validated['starts_on'],
+            'sale_ends_at' => $validated['ends_on'],
+        ]);
+        return response()->json([
+            'success' => true,
+            'message' => "{$validated['percent']}% off {$servicePackage->name} is set.",
+            'data' => $this->attachPriceFields($servicePackage->fresh('services')),
+        ]);
+    }
+
+    public function removeDiscount(Store $store, ServicePackage $servicePackage): JsonResponse
+    {
+        if ($servicePackage->store_id !== $store->id) {
+            return response()->json(['success' => false, 'message' => "This package isn't part of your shop."], 403);
+        }
+
+        $servicePackage->update(['sale_percent' => null, 'sale_starts_at' => null, 'sale_ends_at' => null]);
+
+        return response()->json([
+            'success' => true,
+            'message' => "Discount removed from {$servicePackage->name}.",
+            'data' => $this->attachPriceFields($servicePackage->fresh('services')),
+        ]);
+    }
+
+    private function attachPriceFields(ServicePackage $package): ServicePackage
+    {
+        $package->setAttribute('base_price', $package->baseBundlePrice());
+        $package->setAttribute('sale_price', $package->discountedBundlePrice());
+
+        return $package;
     }
 
     /**

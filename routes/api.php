@@ -19,6 +19,7 @@ use App\Http\Controllers\Api\V1\CatalogInteractionController;
 use App\Http\Controllers\Api\V1\CustomerController;
 use App\Http\Controllers\Api\V1\FileUploadController;
 use App\Http\Controllers\Api\V1\JobOrderController;
+use App\Http\Controllers\Api\V1\JobOrderRosterController;
 use App\Http\Controllers\Api\V1\JobOrderTrackingController;
 use App\Http\Controllers\Api\V1\MapLinkController;
 use App\Http\Controllers\Api\V1\MeasurementController;
@@ -33,6 +34,8 @@ use App\Http\Controllers\Api\V1\ServiceController;
 use App\Http\Controllers\Api\V1\ServiceReviewController;
 use App\Http\Controllers\Api\V1\ServicePackageController;
 use App\Http\Controllers\Api\V1\ServicePackageReviewController;
+use App\Http\Controllers\Api\V1\SizingResourceController;
+use App\Http\Controllers\Api\V1\SizingStandardsController;
 use App\Http\Controllers\Api\V1\StaffController;
 use App\Http\Controllers\Api\V1\StoreApplicationController;
 use App\Http\Controllers\Api\V1\StoreApplicationUpdateController;
@@ -79,6 +82,8 @@ Route::prefix('v1')->group(function () {
     Route::post('/auth/register', [AuthController::class, 'register'])->middleware('throttle:6,1,register');
     Route::post('/auth/check-email', [AuthController::class, 'checkEmail'])->middleware('throttle:15,1,check-email');
     Route::post('/auth/login', [AuthController::class, 'login'])->middleware('throttle:6,1,login')->name('login');
+    Route::post('/auth/quick-login', [AuthController::class, 'quickLogin'])->middleware('throttle:10,1,quick-login');
+    Route::post('/auth/forget-device', [AuthController::class, 'forgetDevice'])->middleware('throttle:20,1,forget-device');
     Route::post('/auth/forgot-password', [AuthController::class, 'forgotPassword'])->middleware('throttle:6,1,forgot-password');
     Route::post('/auth/reset-password', [AuthController::class, 'resetPassword'])->middleware('throttle:6,1,reset-password');
     // "Continue with Google" (customers only): browser goes to /redirect,
@@ -141,6 +146,9 @@ Route::prefix('v1')->group(function () {
     Route::get('/track/{trackingCode}', [JobOrderTrackingController::class, 'show'])->middleware('throttle:20,1,track');
 
     // Public Catalog & Booking
+    Route::get('/public/stores/{store:slug}/sizing-standards', [SizingStandardsController::class, 'publicShow']);
+    Route::get('/public/services/{service}/sizing-standards', [SizingStandardsController::class, 'publicServiceShow']);
+    Route::get('/public/services/{service}/roster-template', [JobOrderRosterController::class, 'template']);
     Route::get('/catalog/{store:slug}', [CatalogController::class, 'index']);
     Route::get('/catalog/{store:slug}/booking-settings', [PublicBookingController::class, 'getSettings']);
     Route::get('/catalog/{store:slug}/appointments', [PublicBookingController::class, 'getAppointments']);
@@ -150,6 +158,7 @@ Route::prefix('v1')->group(function () {
 
     Route::middleware(['auth:sanctum', 'throttle:authed'])->group(function () {
         Route::post('/auth/logout', [AuthController::class, 'logout']);
+        Route::post('/auth/remember-device', [AuthController::class, 'rememberDevice'])->middleware('throttle:20,1,remember-device');
         // A tab opened from a signed-in tab gets its own token (lib/tabSession.ts), so sign-outs stay per tab.
         Route::post('/auth/tab-token', [AuthController::class, 'tabToken'])->middleware('throttle:20,1,tab-token');
         Route::get('/auth/me', [AuthController::class, 'me']);
@@ -220,6 +229,10 @@ Route::prefix('v1')->group(function () {
         // An online order of a store service from the service detail page (the page's "Online Order" button):
         // up-front GCash payment included, and the shop runs it through the normal confirm/quote/verify pipeline.
         Route::post('/stores/{store:slug}/service-orders', [JobOrderController::class, 'customerServiceOrder'])->middleware('throttle:sensitive-writes');
+        // Bulk roster spreadsheet validation & chunked import status (customer side).
+        Route::post('/public/stores/{store:slug}/roster-imports/preview', [JobOrderRosterController::class, 'previewImport'])->middleware('throttle:uploads');
+        Route::get('/public/stores/{store:slug}/roster-imports/{import}', [JobOrderRosterController::class, 'importStatus']);
+        Route::get('/public/stores/{store:slug}/roster-imports/{import}/errors', [JobOrderRosterController::class, 'downloadErrors']);
         // The customer's own effective payment policy for that wizard's payment step — the server-side
         // trusted-customer waiver is applied here, so the client never learns the trust flag itself.
         Route::get('/stores/{store:slug}/service-order/payment-policy', [JobOrderController::class, 'customerServiceOrderPaymentPolicy']);
@@ -230,7 +243,11 @@ Route::prefix('v1')->group(function () {
         // user's own id as customer_id, same as /auth/me isn't role-gated.
         Route::get('/my-orders', [JobOrderTrackingController::class, 'myOrders']);
         Route::get('/my-orders/{jobOrder}', [JobOrderTrackingController::class, 'myOrderDetail']);
+        Route::get('/my-orders/{jobOrder}/roster', [JobOrderRosterController::class, 'myOrderRoster']);
+        Route::get('/my-orders/{jobOrder}/roster/export', [JobOrderRosterController::class, 'myOrderExportCsv']);
         Route::post('/my-orders/{jobOrder}/payments', [\App\Http\Controllers\Api\V1\CustomerPaymentController::class, 'store'])->middleware('throttle:sensitive-writes');
+        // The customer cancels their own online order within 1 day of placing it, before the shop starts on it.
+        Route::post('/my-orders/{jobOrder}/cancel', [\App\Http\Controllers\Api\V1\CustomerOrderCancelController::class, 'cancel'])->middleware('throttle:sensitive-writes');
         // The customer approves the final quotation and the cancellation policy before paying the deposit.
         Route::post('/my-orders/{jobOrder}/approve-quotation', [OrderFlowController::class, 'customerApprove'])->middleware('throttle:sensitive-writes');
         // The customer's answer to the final price: accept, ask for changes, or decline.
@@ -258,6 +275,8 @@ Route::prefix('v1')->group(function () {
         // Move your own still-pending request to another time (e.g. after a walk-in took the slot).
         Route::put('/my-appointments/{appointment}/reschedule', [AppointmentController::class, 'rescheduleMine']);
         Route::get('/my-measurements', [MeasurementController::class, 'myMeasurements']);
+        Route::post('/my-measurements', [MeasurementController::class, 'storeMyProfile']);
+        Route::put('/my-measurements/{measurement}', [MeasurementController::class, 'updateMyProfile']);
         Route::get('/my-catalog-reviews', [CatalogInteractionController::class, 'myReviews']);
         Route::get('/my-store-reviews', [StoreReviewController::class, 'myReviews']);
         Route::get('/my-saved-catalog-items', [CatalogInteractionController::class, 'mySavedItems']);
@@ -310,6 +329,18 @@ Route::prefix('v1')->group(function () {
                 // a supervisory action reserved for the owner/branch manager below.
                 Route::get('/jobs', [JobOrderController::class, 'index']);
                 Route::get(JOB_DETAIL_ROUTE, [JobOrderController::class, 'show']);
+                Route::get('/jobs/{jobOrder}/roster', [JobOrderRosterController::class, 'index']);
+                Route::post('/jobs/{jobOrder}/roster', [JobOrderRosterController::class, 'upsertRecipient']);
+                Route::post('/jobs/{jobOrder}/roster/{recipient}/duplicate', [JobOrderRosterController::class, 'duplicateRecipient']);
+                Route::delete('/jobs/{jobOrder}/roster/{recipient}', [JobOrderRosterController::class, 'destroyRecipient']);
+                Route::post('/jobs/{jobOrder}/roster/import', [JobOrderRosterController::class, 'commitToOrder']);
+                Route::get('/jobs/{jobOrder}/roster/export', [JobOrderRosterController::class, 'exportCsv']);
+                Route::post('/roster-imports/preview', [JobOrderRosterController::class, 'previewImport'])->middleware('throttle:uploads');
+                Route::get('/roster-imports/{import}', [JobOrderRosterController::class, 'importStatus']);
+                Route::get('/roster-imports/{import}/errors', [JobOrderRosterController::class, 'downloadErrors']);
+                Route::get('/services/{service}/roster-template', [JobOrderRosterController::class, 'template']);
+                Route::get('/sizing-standards', [SizingStandardsController::class, 'show']);
+                Route::get('/sizing-resources', [SizingResourceController::class, 'index']);
                 Route::put(JOB_DETAIL_ROUTE, [JobOrderController::class, 'update']);
                 // Staff are the ones actually at the workbench — production-evidence
                 // photos are a day-to-day task, not a supervisory decision, so this
@@ -548,10 +579,17 @@ Route::prefix('v1')->group(function () {
                 // Services → Discount: % off every tier between two dates (or remove it).
                 Route::put('/services/{service}/discount', [ServiceController::class, 'setDiscount']);
                 Route::delete('/services/{service}/discount', [ServiceController::class, 'removeDiscount']);
+                Route::put('/sizing-standards', [SizingStandardsController::class, 'update']);
+                Route::post('/sizing-resources', [SizingResourceController::class, 'store']);
+                Route::put('/sizing-resources/{sizingResource}', [SizingResourceController::class, 'update']);
+                Route::delete('/sizing-resources/{sizingResource}', [SizingResourceController::class, 'destroy']);
+                Route::put('/sizing-resource-assignments', [SizingResourceController::class, 'assign']);
                 // Combo packages: create / edit / delete (owner + branch manager, like Services).
                 Route::post('/service-packages', [ServicePackageController::class, 'store']);
                 Route::put('/service-packages/{servicePackage}', [ServicePackageController::class, 'update']);
                 Route::delete('/service-packages/{servicePackage}', [ServicePackageController::class, 'destroy']);
+                Route::put('/service-packages/{servicePackage}/discount', [ServicePackageController::class, 'setDiscount']);
+                Route::delete('/service-packages/{servicePackage}/discount', [ServicePackageController::class, 'removeDiscount']);
                 // GET /catalog (list) and GET /catalog/{catalog} are served by the public routes at the
                 // bottom of this file (CatalogController shows owners/staff of THIS store the full data).
                 Route::post('/catalog', [CatalogController::class, 'store']);

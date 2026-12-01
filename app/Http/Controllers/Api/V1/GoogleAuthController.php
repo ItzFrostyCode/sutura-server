@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Models\RememberedDeviceToken;
 use App\Models\Role;
 use App\Models\User;
 use App\Support\ActivityRecorder;
@@ -142,6 +143,7 @@ class GoogleAuthController extends Controller
         }
 
         $token = $user->createToken('auth_token')->plainTextToken;
+        $deviceToken = RememberedDeviceToken::issueForUser($user, $request->userAgent());
 
         return response()->json([
             'success' => true,
@@ -150,6 +152,7 @@ class GoogleAuthController extends Controller
                 'staff_profile' => null,
                 'store' => null,
                 'token' => $token,
+                'device_token' => $deviceToken,
             ],
         ]);
     }

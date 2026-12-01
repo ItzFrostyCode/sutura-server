@@ -24,6 +24,7 @@ class ServiceController extends Controller
         // Archived services are soft-deleted; the owner sees them only when asking for them (to restore one).
         $query = ($request->boolean('include_archived') ? $store->services()->withTrashed() : $store->services())->with([
             'pricing',
+            'sizingResources',
             'catalogItems' => fn ($q) => $q->with('images')
                 ->withCount(['saves', 'reviews', 'catalogOrders', 'jobOrders'])
                 ->withAvg('reviews', 'rating'),
@@ -67,7 +68,7 @@ class ServiceController extends Controller
         $query = Service::query()
             ->where('is_active', true)
             ->whereHas('store', fn ($q) => $q->where('is_hidden', false)->where('status', 'approved'))
-            ->withCount('reviews')
+            ->withCount(['reviews', 'saves', 'jobOrders'])
             ->withAvg('reviews', 'rating')
             ->with([
                 'pricing',
@@ -134,7 +135,17 @@ class ServiceController extends Controller
             'name_asc' => $query->orderBy('name'),
             'price_asc' => $query->orderBy('base_price'),
             'price_desc' => $query->orderByDesc('base_price'),
-            default => $query->latest(),
+            'sold_asc' => $query->orderBy('job_orders_count')->orderByDesc('id'),
+            'saved_desc' => $query->orderByDesc('saves_count')->orderByDesc('id'),
+            'saved_asc' => $query->orderBy('saves_count')->orderByDesc('id'),
+            'sold_desc' => $query->orderByDesc('job_orders_count')->orderByDesc('id'),
+            // Default: services on sale today come first (same window as Service::saleWindowOpen(), by Manila date), then newest.
+            default => $query
+                ->orderByRaw(
+                    'CASE WHEN sale_percent > 0 AND (sale_starts_at IS NULL OR DATE(sale_starts_at) <= ?) AND (sale_ends_at IS NULL OR DATE(sale_ends_at) >= ?) THEN 0 ELSE 1 END',
+                    [now()->toDateString(), now()->toDateString()],
+                )
+                ->latest(),
         };
 
         $services = $query->paginate($request->input('per_page', 12));
@@ -159,6 +170,8 @@ class ServiceController extends Controller
             // for AVG() (a numeric string, not a float) — same rounding as
             // StoreController::publicIndex/CatalogController do for the same reason.
             $arr['reviews_avg_rating'] = $service->reviews_avg_rating !== null ? round((float) $service->reviews_avg_rating, 1) : null;
+            $arr['orders_count'] = (int) ($service->job_orders_count ?? 0);
+            $arr['saves_count'] = (int) ($service->saves_count ?? 0);
 
             return $arr;
         });
@@ -194,6 +207,7 @@ class ServiceController extends Controller
             ->withAvg('reviews', 'rating')
             ->with([
                 'pricing',
+                'sizingResources',
                 // Individual reviews (star-only, no comment column on this
                 // table — see ServiceReview's own docblock) so the service
                 // detail page's "View All" ratings screen has something to
@@ -207,7 +221,11 @@ class ServiceController extends Controller
                 'garment_types', 'capabilities', 'base_price', 'sale_price', 'sale_starts_at', 'sale_ends_at',
                 'estimated_days', 'estimated_days_max', 'is_active', 'status', 'price_display', 'image_url', 'custom_fields', 'roster_fields',
                 'min_order_qty', 'own_fabric_deduction', 'size_chart_image_url', 'size_chart_columns', 'size_chart_rows',
-                'measurement_requirement', 'fitting_requirement', 'payment_policy', 'payment_policy_percent',
+                'standard_size_chart', 'size_guide',
+                'measurement_requirement', 'fitting_requirement', 'payment_policy', 'payment_policy_percent', 'rush_payment_policy',
+                'rush_available', 'rush_fee_mode', 'rush_fee_percent', 'rush_fee_per_piece',
+                // The discount % (options are cut by it too), the measurements an order asks for and the add-ons.
+                'sale_percent', 'measurement_config', 'add_ons',
             ])
             ->each(function (Service $service) use ($store) {
                 // withAvg() returns a numeric string, not a float — round it
@@ -221,6 +239,7 @@ class ServiceController extends Controller
                 // (measurements, fitting, deposit) — the service setting when set,
                 // else the shop default. Same resolution the job order snapshots on creation.
                 $service->order_requirements = OrderRequirements::resolve($store, [$service]);
+                $service->sizing_standards = \App\Support\StandardSizeCharts::resolve($store, $service);
             });
 
         return response()->json([
@@ -240,6 +259,7 @@ class ServiceController extends Controller
 
         $service->load([
             'pricing',
+            'sizingResources',
             'catalogItems' => fn ($q) => $q->with('images')
                 ->withCount(['saves', 'reviews', 'catalogOrders', 'jobOrders'])
                 ->withAvg('reviews', 'rating'),
@@ -284,9 +304,33 @@ class ServiceController extends Controller
         return $validated;
     }
 
+    /** Stored in a clean shape: the measurement config's known keys only, add-ons as label + number. */
+    private function withMeasurementsAndAddOns(array $validated): array
+    {
+        if (array_key_exists('measurement_config', $validated)) {
+            $validated['measurement_config'] = \App\Support\MeasurementTemplates::normalize($validated['measurement_config']);
+        }
+        if (array_key_exists('add_ons', $validated)) {
+            $validated['add_ons'] = $validated['add_ons'] === null ? null : array_values(array_map(
+                fn ($a) => ['label' => trim((string) $a['label']), 'amount' => round((float) $a['amount'], 2)],
+                $validated['add_ons'],
+            ));
+        }
+        if (array_key_exists('standard_size_chart', $validated) && is_array($validated['standard_size_chart'])) {
+            $validated['standard_size_chart'] = \App\Support\StandardSizeCharts::normalizeChart($validated['standard_size_chart'], 'in', false);
+        }
+        if (array_key_exists('size_guide', $validated) && is_array($validated['size_guide'])) {
+            $validated['size_guide'] = \App\Support\StandardSizeCharts::normalizeGuide($validated['size_guide'], false);
+        }
+
+        return $validated;
+    }
+
     public function store(StoreServiceRequest $request, Store $store): JsonResponse
     {
-        $validated = $request->validated();
+        $validated = $this->withMeasurementsAndAddOns($request->validated());
+        // The non-null value 1 is the existing "no additional minimum" sentinel.
+        $validated['min_order_qty'] ??= 1;
         $tiers = $validated['pricing_tiers'] ?? [];
         unset($validated['pricing_tiers']);
 
@@ -372,7 +416,10 @@ class ServiceController extends Controller
             return response()->json(['success' => false, 'message' => "This service isn't part of your shop."], 403);
         }
 
-        $validated = $request->validated();
+        $validated = $this->withMeasurementsAndAddOns($request->validated());
+        if (array_key_exists('min_order_qty', $validated) && $validated['min_order_qty'] === null) {
+            $validated['min_order_qty'] = 1;
+        }
         $hasTiers = array_key_exists('pricing_tiers', $validated) && $validated['pricing_tiers'] !== null;
         if ($hasTiers) {
             $tiers = $validated['pricing_tiers'];

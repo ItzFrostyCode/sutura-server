@@ -318,6 +318,20 @@ class PreProductionFlowTest extends TestCase
         $this->actingAs($this->owner)->postJson("/api/v1/stores/{$this->store->id}/jobs/{$job->id}/accept-request")->assertStatus(422);
     }
 
+    public function test_online_order_request_enforces_a_configured_service_minimum(): void
+    {
+        $this->service->update(['min_order_qty' => 4]);
+        $payload = [
+            'service_id' => $this->service->id,
+            'garment_description' => 'A barong for my wedding in December',
+        ];
+
+        $this->actingAs($this->customer)->postJson('/api/v1/stores/test-store/order-requests', [...$payload, 'quantity' => 3])
+            ->assertStatus(422)->assertJsonPath('code', 'below_minimum');
+        $this->actingAs($this->customer)->postJson('/api/v1/stores/test-store/order-requests', [...$payload, 'quantity' => 4])
+            ->assertStatus(201);
+    }
+
     public function test_a_part_that_was_already_paid_is_not_asked_for_again(): void
     {
         $job = $this->order();

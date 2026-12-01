@@ -3,6 +3,7 @@
 namespace Tests\Feature\Api\V1;
 
 use App\Models\JobOrder;
+use App\Models\PaymentMethod;
 use App\Models\Role;
 use App\Models\Service;
 use App\Models\ServicePricing;
@@ -57,7 +58,17 @@ class PricingOptionUnitTest extends TestCase
         return $this->actingAs($this->customer)->postJson("/api/v1/stores/{$this->store->slug}/service-orders", array_merge([
             'service_id' => $this->service->id, 'contact_phone' => '09171234567', 'order_mode' => 'individual', 'quantity' => 1,
             'material_source' => 'store_supplied', 'payment_term' => 'downpayment', 'measure_area' => 'top',
+            // Paid when ordering, by GCash with the receipt.
+            'payment_method_id' => $this->gcashId(), 'payment_receipt' => 'receipts/gcash.png',
         ], $extra));
+    }
+
+    private function gcashId(): int
+    {
+        return PaymentMethod::firstOrCreate(
+            ['store_id' => $this->store->id, 'kind' => 'gcash'],
+            ['name' => 'GCash', 'account_name' => 'Shop', 'account_number' => '09171234567'],
+        )->id;
     }
 
     private function shopOrder(array $extra = [], array $data = []): \Illuminate\Testing\TestResponse
@@ -120,13 +131,14 @@ class PricingOptionUnitTest extends TestCase
 
     public function test_top_only_is_one_garment_per_unit_and_covers_only_the_top(): void
     {
-        $r = $this->order(['pricing_id' => $this->top->id, 'quantity' => 3, 'measure_area' => 'both', 'size' => 'M', 'individual_measurements' => ['chest' => 40, 'waist' => 32]])->assertStatus(201);
+        $r = $this->order(['pricing_id' => $this->top->id, 'quantity' => 3, 'measure_area' => 'both', 'size' => 'M', 'individual_measurements' => ['chest' => 40, 'inseam' => 30]])->assertStatus(201);
         $job = JobOrder::findOrFail($r->json('data.id'));
 
         $this->assertSame(1050.0, (float) $job->total_amount);
         $this->assertSame([3, 3], [$job->orderedQuantity(), $job->garmentCount()]);
         $this->assertSame('top', $job->custom_order_data['measure_area']);
-        $this->assertSame(['unit' => 'in', 'chest' => '40'], $job->custom_order_data['individual_measurements'], 'A top has no waist');
+        // 2026-12-01: the waist is a top measurement too (the team lead's TOP list); a top never keeps the inseam.
+        $this->assertSame(['unit' => 'in', 'chest' => '40'], $job->custom_order_data['individual_measurements'], 'A top has no inseam');
     }
 
     public function test_an_option_with_nothing_configured_behaves_as_before(): void
@@ -145,13 +157,31 @@ class PricingOptionUnitTest extends TestCase
     {
         $this->service->update(['capabilities' => ['bulk_orders'], 'min_order_qty' => 3]);
         $person = fn ($i) => ['player_name' => "P{$i}", 'size' => 'M', 'bottom_size' => 'L'];
-        // One person has no minimum.
+        // Individual minimums count physical garments: one set is two pieces, below three.
+        $this->order(['pricing_id' => $this->set->id, 'quantity' => 1, 'size' => 'M', 'size_bottom' => 'L'])
+            ->assertStatus(422)->assertJsonPath('code', 'below_minimum')->assertJsonPath('quantity', 2);
+        $this->order(['pricing_id' => null, 'measure_area' => null, 'items' => [[
+            'pricing_id' => $this->set->id,
+            'garment_part' => 'both',
+            'quantity' => 1,
+            'cut' => "Men's",
+            'sizing_method' => 'shop',
+        ]]])->assertStatus(422)->assertJsonPath('code', 'below_minimum')->assertJsonPath('quantity', 2);
+        // Two sets are four garments, so the individual minimum is met.
         $this->order(['pricing_id' => $this->set->id, 'quantity' => 2, 'size' => 'M', 'size_bottom' => 'L'])->assertStatus(201);
         // A group needs the shop's minimum of people.
         $this->order(['pricing_id' => $this->set->id, 'order_mode' => 'bulk', 'roster' => array_map($person, [1, 2])])->assertStatus(422);
         $ok = $this->order(['pricing_id' => $this->set->id, 'order_mode' => 'bulk', 'roster' => array_map($person, [1, 2, 3])])->assertStatus(201);
         $job = JobOrder::findOrFail($ok->json('data.id'));
         $this->assertSame([3, 6], [$job->orderedQuantity(), $job->garmentCount()], '3 people in sets meet the minimum of 3 even though they are 6 garments');
+    }
+
+    public function test_no_additional_minimum_allows_an_individual_order_of_one_piece(): void
+    {
+        $this->service->update(['min_order_qty' => 1]);
+
+        $this->order(['pricing_id' => $this->legacy->id, 'quantity' => 1, 'measure_area' => 'both', 'size' => 'M', 'size_bottom' => 'L'])
+            ->assertStatus(201);
     }
 
     // The shop's New Job Order ─────────────────────────────────────────────────────────────────────

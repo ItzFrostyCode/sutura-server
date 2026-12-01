@@ -84,6 +84,7 @@ class UpdateJobOrderRequest extends FormRequest
             'custom_order_data.team_roster.*.completed' => ['nullable', 'boolean'],
             // Each person's body measurements / "measure at shop" flag (walk-in bulk orders).
             ...RosterMeasurementRules::rules(),
+            ...RosterMeasurementRules::normalizedPayloadRules($store?->id),
             'store_branch_id' => [
                 'nullable', 'integer',
                 Rule::exists('store_branches', 'id')->where('store_id', $store?->id),

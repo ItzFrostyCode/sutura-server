@@ -134,9 +134,12 @@ class JobOrder extends Model
      */
     protected $appends = ['ordered_quantity', 'garment_count', 'sold_as'];
 
+    // Every view of an order (owner, staff, customer, public tracker) names the combo it's for (team lead's model).
+    protected $with = ['servicePackage:id,name,bundle_price,service_category', 'servicePackage.services:id,name'];
+
     protected $fillable = [
         'order_number', 'tracking_code', 'intake_channel', 'fulfillment_type', 'store_id', 'store_branch_id', 'appointment_id', 'customer_id', 'service_id', 'service_package_id',
-        'catalog_item_id', 'assigned_staff_id', 'assigned_to', 'measurement_id', 'measurement_source', 'quantity', 'total_amount',
+        'catalog_item_id', 'assigned_staff_id', 'assigned_to', 'measurement_id', 'measurement_source', 'quantity', 'uses_normalized_items', 'roster_summary', 'total_amount',
         'balance', 'payment_status', 'status', 'due_date', 'notes',
         'custom_order_data',
         'measurement_requirement', 'fitting_requirement', 'payment_policy', 'payment_policy_percent',
@@ -184,6 +187,8 @@ class JobOrder extends Model
 
     protected $casts = [
         'quantity' => 'integer',
+        'uses_normalized_items' => 'boolean',
+        'roster_summary' => 'array',
         'total_amount' => 'decimal:2',
         'balance' => 'decimal:2',
         // Explicit Y-m-d — a bare 'date' cast still round-trips through
@@ -381,7 +386,40 @@ class JobOrder extends Model
         return $this->hasMany(OrderHandover::class)->orderBy('id');
     }
 
+    public function recipients(): HasMany
+    {
+        return $this->hasMany(JobOrderRecipient::class)->orderBy('sort_order')->orderBy('id');
+    }
+
+    public function orderItems(): HasMany
+    {
+        return $this->hasMany(JobOrderItem::class)->orderBy('sort_order')->orderBy('id');
+    }
+
     /** Tailors the owner planned for this order (separate from the automatic staffStages attribution). */
+    /**
+     * Plain staff see and work only on the orders assigned to them (team lead's rule, 2026-10-27): the assigned tailor
+     * (assigned_staff_id / assigned_to) or one of the order's planned tailors (job_order_assignees).
+     */
+    public function scopeAssignedTo($query, int $userId)
+    {
+        return $query->where(fn ($q) => $q->where('assigned_staff_id', $userId)
+            ->orWhere('assigned_to', $userId)
+            ->orWhereHas('assignees', fn ($a) => $a->where('user_id', $userId)));
+    }
+
+    /** Whether a plain staff account may open or update this order (owner and branch manager always may). */
+    public function staffMayWorkOn(User $user): bool
+    {
+        if ($user->hasRole('store_owner') || $user->hasRole('branch_manager') || ! $user->hasRole('staff')) {
+            return true;
+        }
+
+        return (int) $this->assigned_staff_id === (int) $user->id
+            || (int) $this->assigned_to === (int) $user->id
+            || $this->assignees()->where('user_id', $user->id)->exists();
+    }
+
     public function assignees(): HasMany
     {
         return $this->hasMany(JobOrderAssignee::class)->orderBy('id');
@@ -430,6 +468,18 @@ class JobOrder extends Model
 
         if (! empty($this->custom_order_data['size_breakdown'] ?? null)) {
             return true;
+        }
+
+        if ($this->uses_normalized_items && (int) ($this->roster_summary['recipients_count'] ?? 0) >= 2) {
+            return true;
+        }
+
+        if (($this->custom_order_data['order_mode'] ?? null) === 'bulk') {
+            return true;
+        }
+
+        if (($this->custom_order_data['order_mode'] ?? null) === 'individual') {
+            return false;
         }
 
         return $this->service?->hasType(Service::TYPE_BULK_SUBLIMATION) ?? false;
@@ -523,6 +573,9 @@ class JobOrder extends Model
     /** The team-list size that means "measured for this person" instead of a chart size (same word as the client's CUSTOM_SIZE). */
     public const CUSTOM_SIZE = 'Custom Fit';
 
+    /** The size label that means the recipient will be measured later at the shop. */
+    public const SHOP_SIZED = 'Measure at shop';
+
     /**
      * Pieces in a team list: each person's own `qty` (at least 1, so a list without quantities is one piece each),
      * added up. A person and a piece are different things: one wearer can need several garments.
@@ -531,15 +584,19 @@ class JobOrder extends Model
     {
         $pieces = 0;
         foreach ((array) $roster as $row) {
-            $pieces += min(500, max(1, (int) (is_array($row) ? ($row['qty'] ?? 1) : 1)));
+            $pieces += min(2500, max(1, (int) (is_array($row) ? ($row['qty'] ?? $row['quantity'] ?? 1) : 1)));
         }
 
         return $pieces;
     }
 
-    /** The wearers on a group order (rows of its team list); 0 for an order that is not a group order. */
+    /** The wearers on a group order (rows of its team list / normalized recipients); 0 for an order that is not a group order. */
     public function peopleCount(): int
     {
+        if ($this->uses_normalized_items && isset($this->roster_summary['recipients_count'])) {
+            return (int) $this->roster_summary['recipients_count'];
+        }
+
         return (int) ($this->custom_order_data['people_count'] ?? 0);
     }
 
@@ -566,12 +623,22 @@ class JobOrder extends Model
     }
 
     /**
-     * What was ordered, in the unit it was sold in. A group order made after the people count was recorded has
-     * `quantity` 1 because the team list holds the wearers, so its quantity is the units on that list (each
-     * person's `qty`, one when none was given). Older orders keep counting `quantity`.
+     * What was ordered, in the unit it was sold in. Uses normalized SQL summary first when present
+     * (supporting 1,500+ recipients & multi-garment individual orders cleanly), else falls back to team_roster/quantity.
      */
     public function orderedQuantity(): int
     {
+        if ($this->uses_normalized_items) {
+            $summaryQty = (int) ($this->roster_summary['ordered_quantity'] ?? 0);
+            if ($summaryQty > 0) {
+                return $summaryQty;
+            }
+            $sumQty = (int) $this->orderItems()->sum('quantity');
+            if ($sumQty > 0) {
+                return $sumQty;
+            }
+        }
+
         $people = $this->peopleCount();
         if ($people <= 0) {
             return (int) $this->quantity;
@@ -584,11 +651,22 @@ class JobOrder extends Model
     /** How many physical garments have to be handed over: the ordered quantity × the garments in one unit (2 for a set). */
     public function garmentCount(): int
     {
+        if ($this->uses_normalized_items) {
+            $summaryGarments = (int) ($this->roster_summary['garment_count'] ?? 0);
+            if ($summaryGarments > 0) {
+                return $summaryGarments;
+            }
+            $sumGarments = (int) $this->orderItems()->sum('garment_count');
+            if ($sumGarments > 0) {
+                return $sumGarments;
+            }
+        }
+
         // A team whose people got different options (sets for most, a blouse for some): count each person's own pieces.
         $roster = $this->custom_order_data['team_roster'] ?? null;
         if (is_array($roster) && collect($roster)->contains(fn ($r) => is_array($r) && array_key_exists('sold_as', $r))) {
             return (int) collect($roster)->sum(fn ($r) => is_array($r)
-                ? min(500, max(1, (int) ($r['qty'] ?? 1))) * (($r['sold_as'] ?? ($this->soldAsSet() ? 'set' : null)) === 'set' ? 2 : 1)
+                ? min(2500, max(1, (int) ($r['qty'] ?? $r['quantity'] ?? 1))) * (($r['sold_as'] ?? ($this->soldAsSet() ? 'set' : null)) === 'set' ? 2 : 1)
                 : 0);
         }
 
@@ -687,6 +765,10 @@ class JobOrder extends Model
             $chain = [$item, $item?->service_id ? Service::find($item->service_id) : null];
             if (! $item && $job->service_id) {
                 $chain[] = Service::find($job->service_id);
+            }
+            // A combo package ordered as one set uses its own requirements, else the shop's (team lead's rule).
+            if ($job->service_package_id) {
+                $chain = [\App\Models\ServicePackage::find($job->service_package_id)];
             }
             $chosenPolicy = array_key_exists('payment_policy', $job->getAttributes());
             $resolved = OrderRequirements::resolve($store, $chain);
@@ -799,6 +881,10 @@ class JobOrder extends Model
         $this->makeHidden(self::MONEY_FIELDS);
         foreach (['payments', 'quotationVersions', 'refunds'] as $relation) {
             $this->unsetRelation($relation);
+        }
+        // The combo's bundle price is a price too (the package itself stays: staff need to know what is being made).
+        if ($this->relationLoaded('servicePackage') && $this->servicePackage) {
+            $this->servicePackage->makeHidden(['bundle_price']);
         }
         // The price a customer saw when ordering online is kept inside the order's data: not for staff either.
         $data = $this->custom_order_data;

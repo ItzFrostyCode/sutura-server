@@ -165,8 +165,8 @@ class AppointmentController extends Controller
             ->with([
                 'store:id,name,slug,logo_path',
                 'branch:id,name,address,city',
-                'service:id,name,service_category',
-                'catalogItem:id,name,garment_type',
+                'service:id,name,service_category,service_leaf_type',
+                'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price',
                 'items.service:id,name,base_price,service_category',
                 'items.catalogItem:id,name,garment_type',
                 'jobOrder:id,customer_id,order_number,status,tracking_code',
@@ -383,8 +383,8 @@ class AppointmentController extends Controller
         $appointment->load([
             'store:id,name,slug,logo_path',
             'branch:id,name,address,city',
-            'service:id,name,service_category',
-            'catalogItem:id,name,garment_type',
+            'service:id,name,service_category,service_leaf_type',
+            'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price',
             'items.service:id,name,service_category,base_price',
             'items.catalogItem:id,name,garment_type',
             'jobOrder:id,customer_id,order_number,status,tracking_code',
@@ -454,7 +454,7 @@ class AppointmentController extends Controller
 
         $query = $store->appointments()->with([
             'customer:id,name,email,contact_email,phone',
-            'service:id,name,base_price,service_category', 'catalogItem:id,name,garment_type',
+            'service:id,name,base_price,service_category,service_leaf_type', 'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price',
             'branch:id,name',
             'assignedStaff:id,name',
             'jobOrder:id,order_number,status',
@@ -498,11 +498,8 @@ class AppointmentController extends Controller
         if ($request->boolean('awaiting_job')) {
             $query->awaitingJob();
         }
-        // The list stays small as history grows: the last 30 days plus anything still open, unless older ones are asked for.
-        if (! $request->boolean('include_past') && ! $request->filled('date') && ! $request->boolean('awaiting_job')) {
-            $query->where(fn ($q) => $q->where('scheduled_at', '>=', now()->subDays(30)->startOfDay())
-                ->orWhereIn('status', ['pending', 'confirmed', 'in_progress']));
-        }
+        // The whole history is listed (team lead's rule): the dashboard's Appointments page counts Completed and the
+        // calendar from this list, so a 30-day cut-off made older completed visits vanish from both.
 
         return response()->json([
             'success' => true,
@@ -807,8 +804,8 @@ class AppointmentController extends Controller
 
         $appointment->load([
             'customer:id,name,email,contact_email,phone',
-            'service:id,name,base_price,service_category',
-            'catalogItem:id,name,garment_type',
+            'service:id,name,base_price,service_category,service_leaf_type',
+            'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price',
             'items.service:id,name,base_price,service_category',
             'items.catalogItem:id,name,garment_type',
             'branch:id,name',
@@ -840,7 +837,7 @@ class AppointmentController extends Controller
                 ? "Walk-in appointment confirmed. {$preemptedCount} pending online booking(s) for this slot were notified to reschedule."
                 : 'Appointment created successfully.',
             'preempted_count' => $preemptedCount,
-            'data' => $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category', 'catalogItem:id,name,garment_type', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number']),
+            'data' => $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category,service_leaf_type', 'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number']),
         ], 201);
     }
 
@@ -1218,7 +1215,7 @@ class AppointmentController extends Controller
                     $appointment->forceFill(['reminder_sent_at' => null])->save();
                 }
 
-                $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category', 'catalogItem:id,name,garment_type', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number']);
+                $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category,service_leaf_type', 'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number']);
 
                 // ── Notifications ─────────────────────────────────────────────────────
                 $customer = $appointment->customer;
@@ -1330,7 +1327,7 @@ class AppointmentController extends Controller
             'success' => true,
             'started' => $started,
             'message' => $started ? 'Visit started.' : 'Arrival recorded. Another visit is using the branch until the booked time, so the customer waits.',
-            'data' => $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category', 'catalogItem:id,name,garment_type', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number']),
+            'data' => $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category,service_leaf_type', 'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number']),
         ]);
     }
 
@@ -1417,7 +1414,7 @@ class AppointmentController extends Controller
                 ]);
             }
         }
-        $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category', 'catalogItem:id,name,garment_type', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number']);
+        $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category,service_leaf_type', 'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number']);
 
         $customer = $appointment->customer;
         $newStatus = $updateData['status'];
@@ -1489,7 +1486,7 @@ class AppointmentController extends Controller
             'ip_address' => $request->ip(),
         ]);
 
-        return response()->json(['success' => true, 'data' => $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category', 'catalogItem:id,name,garment_type', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number'])]);
+        return response()->json(['success' => true, 'data' => $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category,service_leaf_type', 'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number'])]);
     }
 
     private function validateAndEnforceRole(Appointment $appointment, bool $isStaff, ?string $newStatus): ?string
@@ -1564,7 +1561,7 @@ class AppointmentController extends Controller
                 'cancellation_reason' => $validated['reason'],
                 'rebooking_blocked' => $validated['block_rebooking'] ?? false,
             ]);
-            $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category', 'catalogItem:id,name,garment_type', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number']);
+            $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category,service_leaf_type', 'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price', 'branch:id,name', 'assignedStaff:id,name', 'jobOrder:id,order_number']);
 
             $customer = $appointment->customer;
             if ($customer) {
@@ -1773,7 +1770,7 @@ class AppointmentController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Payment status updated.',
-            'data' => $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category', 'catalogItem:id,name,garment_type', 'branch:id,name']),
+            'data' => $appointment->load(['customer:id,name,email,contact_email,phone', 'service:id,name,base_price,service_category,service_leaf_type', 'catalogItem:id,name,department,subcategory,garment_structure,garment_type', 'servicePackage:id,name,bundle_price,service_category,image_url', 'servicePackage.services:id,name,base_price', 'branch:id,name']),
         ]);
     }
 }

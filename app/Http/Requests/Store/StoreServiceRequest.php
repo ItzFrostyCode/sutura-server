@@ -13,15 +13,19 @@ class StoreServiceRequest extends FormRequest
 {
     public function authorize(): bool
     {
-        // Services are shop-wide, so only the shop owner writes them. A branch manager can read the list
-        // but not change it. The route group (role:store_owner) is the first gate; this is the second.
-        return $this->user()->hasRole('store_owner');
+        // Branch managers create/edit services too (team lead's rule): the dashboard shows Services to them and
+        // lets them edit (useCanManageOfferings). The route group (role:store_owner,branch_manager) is the first
+        // gate; this coarse check is the second, so both must agree.
+        return $this->user()->hasRole('store_owner') || $this->user()->hasRole('branch_manager');
     }
 
     /** A set is one top and one bottom: it cannot be sold as a set while covering only one part. */
     public function withValidator(Validator $validator): void
     {
         $validator->after(function (Validator $v) {
+            if (is_array($this->input('measurement_config')) && ($problem = \App\Support\MeasurementTemplates::problem($this->input('measurement_config')))) {
+                $v->errors()->add('measurement_config', $problem);
+            }
             foreach ((array) $this->input('pricing_tiers', []) as $i => $tier) {
                 if (($tier['sold_as'] ?? null) === 'set' && ($tier['covers'] ?? null) !== 'both') {
                     $v->errors()->add("pricing_tiers.$i.sold_as", 'A set is one top and one bottom: set what it covers to Top & Bottom.');
@@ -85,12 +89,22 @@ class StoreServiceRequest extends FormRequest
             'custom_fields.*.options.*' => ['nullable', 'string', 'max:100'],
             'roster_fields' => ['nullable', 'array', 'max:10'],
             'roster_fields.*.id' => ['required_with:roster_fields', 'string', 'max:64'],
-            'roster_fields.*.label' => ['required_with:roster_fields', 'string', 'max:60'],
+            // Sewing only: a printing detail (Jersey Number, Nickname, Position) is not a column SUTURA asks.
+            'roster_fields.*.label' => ['required_with:roster_fields', 'string', 'max:60', function (string $attribute, mixed $value, \Closure $fail) {
+                if (\App\Support\SewingOnly::isPrintingColumn(is_string($value) ? $value : null)) {
+                    $fail("\"{$value}\" is a printing detail. SUTURA covers sewing only, so ask for things like Department or Section instead.");
+                }
+            }],
             'roster_fields.*.type' => ['required_with:roster_fields', 'in:text,number,select'],
             'roster_fields.*.required' => ['nullable', 'boolean'],
             'roster_fields.*.options' => ['nullable', 'array', 'max:30'],
             'roster_fields.*.options.*' => ['nullable', 'string', 'max:100'],
             'pricing_tiers' => ['nullable', 'array'],
+            // Extras the customer can add (name + price per piece), and the body measurements an order asks for.
+            'add_ons' => ['nullable', 'array', 'max:20'],
+            'add_ons.*.label' => ['required', 'string', 'max:60', 'distinct'],
+            'add_ons.*.amount' => ['required', 'numeric', 'min:0', 'max:9999999'],
+            ...\App\Support\MeasurementTemplates::rules(),
             'pricing_tiers.*.label' => ['required', 'string', 'max:100'],
             'pricing_tiers.*.amount' => ['nullable', 'numeric', 'min:0'],
             // What an option covers and what one ordered unit is: two separate settings (null = not configured, the legacy behaviour).
@@ -110,6 +124,9 @@ class StoreServiceRequest extends FormRequest
             'size_chart_rows.*.size' => ['required_with:size_chart_rows', 'string', 'max:100'],
             'size_chart_rows.*.values' => ['nullable', 'array'],
             'size_chart_rows.*.values.*' => ['nullable', 'string', 'max:100'],
+            'standard_size_chart' => ['nullable', 'array'],
+            'size_guide' => ['nullable', 'array'],
+            'size_guide.diagram_mode' => ['nullable', Rule::in(['system', 'shop', 'both'])],
         ];
     }
 }

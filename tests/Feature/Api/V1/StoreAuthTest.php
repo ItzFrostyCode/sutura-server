@@ -215,7 +215,7 @@ class StoreAuthTest extends TestCase
         $shadow = User::create([
             'name' => 'Walk-in Maria',
             'email' => 'walkin_1720000000_abcd@sutura.com',
-            'phone' => '09171234567',
+            'phone' => '+639171234567',
             'password' => bcrypt('temporary_random'),
             'password_set_at' => null,
         ]);
@@ -238,7 +238,7 @@ class StoreAuthTest extends TestCase
             'id' => $shadow->id,
             'email' => 'maria.santos@gmail.com',
             'name' => 'Maria Santos',
-            'phone' => '09171234567',
+            'phone' => '+639171234567',
         ]);
 
         // No orphaned synthetic account remains

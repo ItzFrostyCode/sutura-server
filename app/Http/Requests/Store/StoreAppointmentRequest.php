@@ -14,6 +14,15 @@ class StoreAppointmentRequest extends FormRequest
         return true;
     }
 
+    /** A visit for a service or design when one is sent, otherwise a general shop visit. */
+    protected function prepareForValidation(): void
+    {
+        if (! $this->filled('kind')) {
+            $forService = $this->filled('service_id') || $this->filled('catalog_item_id') || ! empty($this->input('items'));
+            $this->merge(['kind' => $forService ? 'service' : 'shop']);
+        }
+    }
+
     public function rules(): array
     {
         $store = $this->route('store');
@@ -41,18 +50,10 @@ class StoreAppointmentRequest extends FormRequest
             'pieces_count' => ['nullable', 'integer', 'min:1', 'max:5000'],
             'visit_notes' => ['nullable', 'string', 'max:4000'],
             // Service (for one of the shop's services) or Shop (a general visit). Production is system-made only.
+            // The shop's Schedule Appointment form (team lead's) sends no kind: prepareForValidation() fills it in.
             'kind' => ['required', Rule::in(Appointment::BOOKABLE_KINDS)],
-            // A service visit's purpose follows the service; a shop visit is consultation, measurement or other.
-            // Fitting and pickup are made by the system for a production order, never typed in.
-            'appointment_type' => [
-                'nullable', Rule::in(Appointment::BOOKABLE_TYPES),
-                // Measuring or altering needs a service; a general shop visit can only be a consultation or "other".
-                function ($attribute, $value, $fail) {
-                    if ($this->input('kind') === 'shop' && in_array($value, Appointment::TYPES_REQUIRING_SERVICE, true)) {
-                        $fail('Choose a service for a measurement or alteration visit.');
-                    }
-                },
-            ],
+            // The shop can schedule any type, fitting and pickup included (team lead's rule); no type needs a service.
+            'appointment_type' => ['nullable', Rule::in(Appointment::TYPES)],
             'purpose_label' => ['nullable', 'string', 'max:60', 'required_if:appointment_type,other'],
             'service_id' => [
                 'nullable', 'integer', 'required_if:kind,service',
