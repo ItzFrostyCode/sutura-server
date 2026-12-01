@@ -9,6 +9,20 @@ use App\Models\Store;
 class JobMeasurementSync
 {
     /**
+     * The part of the body an online order measured (Joshua's customer order: top / bottom / both), in the team
+     * lead's `garment` words that his measurement form reads (top, bottom, full_set).
+     */
+    private static function garmentForArea(mixed $area): ?string
+    {
+        return match ($area) {
+            'top' => 'top',
+            'bottom' => 'bottom',
+            'both' => 'full_set',
+            default => null,
+        };
+    }
+
+    /**
      * Synchronize body measurements and sheets from a job order's custom_order_data
      * into the customer's measurement profiles in the database and link measurement_id.
      *
@@ -16,22 +30,6 @@ class JobMeasurementSync
      * passes 'customer'; shop-entered data (job creation/updates, backfill) keeps
      * the 'store_owner' default.
      */
-    /**
-     * The numbers are the same. A profile saved before profiles carried their part (`_area`) and unit (`_unit`) is not
-     * "changed" just because the order now says so: it keeps its version instead of getting a new one on the next save.
-     */
-    private static function sameMetrics(?array $saved, array $new): bool
-    {
-        $saved ??= [];
-        foreach (['_area', '_unit'] as $key) {
-            if (! array_key_exists($key, $saved)) {
-                unset($new[$key]);
-            }
-        }
-
-        return $saved === $new;
-    }
-
     public static function syncForJob(Store $store, JobOrder $jobOrder, string $source = 'store_owner'): ?Measurement
     {
         $customData = $jobOrder->custom_order_data ?? [];
@@ -56,21 +54,23 @@ class JobMeasurementSync
             return null;
         }
 
+        // A profile also keeps its unit and what it was made for. Those aren't
+        // measurements, so they never count as a change; a new version keeps them.
+        // `==` (not `===`): the same values in another order are not a change either.
+        // Keys starting with "_" (`_area` / `_unit` on profiles saved before `unit` / `garment`) are ignored too.
+        $unit = ($individual['unit'] ?? null) === 'cm' ? 'cm' : 'in';
+        $sameAs = fn (Measurement $m) => array_filter(
+            array_diff_key($m->metrics ?? [], ['unit' => 1, 'garment' => 1]),
+            fn ($k) => ! str_starts_with((string) $k, '_'),
+            ARRAY_FILTER_USE_KEY,
+        ) == $metrics && ($m->photo_urls ?? []) == $sheets;
+        $orderGarment = self::garmentForArea($customData['measure_area'] ?? null);
+        $withExtras = fn (?Measurement $m) => $metrics + ['unit' => $unit]
+            + (! empty($m?->metrics['garment']) ? ['garment' => $m->metrics['garment']] : ($orderGarment ? ['garment' => $orderGarment] : []));
+
         $customerId = $jobOrder->customer_id;
         if (! $customerId) {
             return null;
-        }
-
-        // What was measured (top / bottom / both) and in which unit travel with the profile; without them a centimetre
-        // profile would be read as inches and the shop could not tell a top-only profile from a full one.
-        if ($metrics !== []) {
-            $area = $customData['measure_area'] ?? null;
-            if (in_array($area, ['top', 'bottom', 'both'], true)) {
-                $metrics['_area'] = $area;
-            }
-            if (is_array($individual) && in_array($individual['unit'] ?? null, ['in', 'cm'], true)) {
-                $metrics['_unit'] = $individual['unit'];
-            }
         }
 
         $garment = ! empty($jobOrder->garment_category)
@@ -90,7 +90,7 @@ class JobMeasurementSync
 
             if ($existing) {
                 // If metrics and sheets are identical, keep it as is
-                if (self::sameMetrics($existing->metrics, $metrics) && $existing->photo_urls === $sheets) {
+                if ($sameAs($existing)) {
                     return $existing;
                 }
 
@@ -102,7 +102,7 @@ class JobMeasurementSync
                         'source' => $source,
                         'profile_name' => $existing->profile_name,
                         'version' => $existing->version + 1,
-                        'metrics' => $metrics,
+                        'metrics' => $withExtras($existing),
                         'photo_urls' => $sheets,
                         'notes' => 'Updated from Job Order ' . $jobOrder->order_number,
                         'status' => 'finalized',
@@ -121,7 +121,7 @@ class JobMeasurementSync
             ->first();
 
         if ($activeProfile) {
-            if (self::sameMetrics($activeProfile->metrics, $metrics) && $activeProfile->photo_urls === $sheets) {
+            if ($sameAs($activeProfile)) {
                 if ($jobOrder->measurement_id !== $activeProfile->id) {
                     $jobOrder->update(['measurement_id' => $activeProfile->id]);
                 }
@@ -135,7 +135,7 @@ class JobMeasurementSync
                 'source' => $source,
                 'profile_name' => $profileName,
                 'version' => $activeProfile->version + 1,
-                'metrics' => $metrics,
+                'metrics' => $withExtras($activeProfile),
                 'photo_urls' => $sheets,
                 'notes' => 'Recorded from Job Order ' . $jobOrder->order_number,
                 'status' => 'finalized',
@@ -150,7 +150,7 @@ class JobMeasurementSync
             'source' => $source,
             'profile_name' => $profileName,
             'version' => 1,
-            'metrics' => $metrics,
+            'metrics' => $withExtras(null),
             'photo_urls' => $sheets,
             'notes' => 'Auto-recorded from Job Order ' . $jobOrder->order_number,
             'status' => 'finalized',
@@ -233,7 +233,7 @@ class JobMeasurementSync
                 $who = trim((string) ($row['name'] ?? $row['player_name'] ?? '')) ?: 'Person '.($i + 1);
                 $profile = self::saveProfile(
                     $store, (int) $jobOrder->customer_id, "{$who} — {$garment} Profile",
-                    $points + ['_area' => in_array($row['measure_area'] ?? null, ['top', 'bottom', 'both'], true) ? $row['measure_area'] : 'both', '_unit' => $unit], [], $source, 'Recorded from Job Order '.$jobOrder->order_number,
+                    $points + ['unit' => $unit, 'garment' => self::garmentForArea($row['measure_area'] ?? null) ?? 'full_set'], [], $source, 'Recorded from Job Order '.$jobOrder->order_number,
                 );
                 $row['measurement_id'] = $profile->id;
             }

@@ -326,6 +326,9 @@ class JobOrderController extends Controller
     {
         $validated = $request->validate([
             'service_id' => 'required|integer',
+            // A combo package ordered as one set: service_id is one of its services
+            // (its questions and sizing are used); the price is the bundle price.
+            'service_package_id' => 'nullable|integer',
             // Philippine mobile: 11 digits starting with 09 (e.g. 09171234567).
             'contact_phone' => ['required', 'string', 'regex:/^09\d{9}$/'],
             'store_branch_id' => 'nullable|integer',
@@ -386,6 +389,10 @@ class JobOrderController extends Controller
             'payment_term' => 'required|in:full,downpayment',
             // How they plan to pay once the shop confirms the price: GCash (proof sent from My Orders) or cash at the shop.
             'payment_method' => 'nullable|in:gcash,cash',
+            // Paid up front by GCash only (team lead's rule): the shop's GCash account + the customer's receipt.
+            'payment_method_id' => 'nullable|integer',
+            'payment_receipt' => 'nullable|string|max:2048',
+            'payment_reference' => 'nullable|string|max:255',
         ]);
 
         $service = Service::where('id', $validated['service_id'])
@@ -397,13 +404,28 @@ class JobOrderController extends Controller
         if (! $service) {
             return response()->json(['success' => false, 'message' => 'This service is not available to order right now.'], 404);
         }
+
+        $package = null;
+        if (! empty($validated['service_package_id'])) {
+            $package = \App\Models\ServicePackage::where('id', $validated['service_package_id'])
+                ->where('store_id', $store->id)
+                ->where('is_active', true)
+                ->with('services')
+                ->first();
+            if (! $package || ! $package->services->contains('id', $service->id)) {
+                return response()->json(['success' => false, 'message' => 'This package is not available to order right now.'], 404);
+            }
+        }
+
         if ($service->hasType(Service::TYPE_ALTERATION_REPAIR)) {
             return response()->json(['success' => false, 'message' => 'Repairs use the repair request form instead.'], 422);
         }
 
         // A service with several pricing lines needs one picked; a single line is implied.
         $pricing = null;
-        if (! empty($validated['pricing_id'])) {
+        if ($package) {
+            // A package has one bundle price; its services' own price options don't apply.
+        } elseif (! empty($validated['pricing_id'])) {
             $pricing = $service->pricing->firstWhere('id', (int) $validated['pricing_id']);
             if (! $pricing) {
                 return response()->json(['success' => false, 'message' => 'That option is no longer offered. Please pick another.'], 422);
@@ -689,7 +711,8 @@ class JobOrderController extends Controller
         // adds to it or asks for a quote (the client works it out the same way: orderLines.ts unitFor).
         $dp = $design ? DesignPricing::resolve($design, $service) : null;
         $unitOf = function (?ServicePricing $p) use ($service, $dp): float {
-            $unit = $p && $p->amount !== null ? (float) $p->amount : (float) $service->effectivePrice();
+            // A running discount (Services → Discount) takes the same % off an option as off the base price.
+            $unit = $p && $p->amount !== null ? $service->discountedAmount((float) $p->amount) : (float) $service->effectivePrice();
 
             return match (true) {
                 $dp === null => $unit,
@@ -715,10 +738,16 @@ class JobOrderController extends Controller
         } else {
             $priceLines = [['label' => $pricing?->label ?? $service->name, 'unit' => $unitOf($pricing), 'qty' => $quantity]];
         }
+        if ($package) {
+            // A combo package is one set at its bundle price (or what its services add up to when the shop left it
+            // blank); its services' own options, a design's price and the own-fabric deduction don't apply.
+            $bundle = (float) ($package->bundle_price ?? $package->services->sum(fn ($s) => (float) $s->effectivePrice()));
+            $priceLines = [['label' => $package->name, 'unit' => $bundle, 'qty' => $quantity]];
+        }
         // A line with no price (a quoted design, an option priced at quotation) leaves the whole order for the shop to price.
         $quotedLine = collect($priceLines)->contains(fn ($l) => $l['unit'] <= 0);
         // Own fabric: the service's per-piece deduction comes off each piece's price (never below 0).
-        $fabricOff = $validated['material_source'] === 'customer_supplied' ? (float) ($service->own_fabric_deduction ?? 0) : 0.0;
+        $fabricOff = ! $package && $validated['material_source'] === 'customer_supplied' ? (float) ($service->own_fabric_deduction ?? 0) : 0.0;
         $fabricDeduction = $quotedLine ? 0.0 : round(array_sum(array_map(fn ($l) => min($fabricOff, $l['unit']) * $l['qty'], $priceLines)), 2);
         $subtotal = $quotedLine ? 0.0 : round(array_sum(array_map(fn ($l) => $l['unit'] * $l['qty'], $priceLines)) - $fabricDeduction, 2);
         $units = array_values(array_unique(array_map(fn ($l) => $l['unit'], $priceLines)));
@@ -763,12 +792,51 @@ class JobOrderController extends Controller
             'needed_by' => ! empty($validated['needed_by']) ? \Carbon\Carbon::parse($validated['needed_by'])->toDateString() : null,
         ], fn ($v) => $v !== null && $v !== '');
 
-        // A request asks for no money. The shop reviews it, confirms the details and the price, the customer accepts that
-        // price, and only then is the deposit due (paid from My Orders and verified by the shop). The term the customer
-        // prefers travels with the order as a note; the rules it runs under are snapshotted by JobOrder::booted.
+        // Paid when ordering (team lead's rule): the chosen term asks for everything, or the deposit share, by GCash with
+        // the receipt; the shop verifies it like any other GCash payment. A combo uses its own requirements, a design its
+        // own then its service's, else the shop's (the same chain JobOrder::booted snapshots). An order with no price yet
+        // (a quoted design or option) asks for nothing now: the customer pays from My Orders once the shop prices it.
+        $requirements = OrderRequirements::resolve($store, $package ? [$package] : [$design, $service]);
+        $amountDue = $totalAmount <= 0 ? 0.0 : ($validated['payment_term'] === 'full' || $requirements['payment_policy'] === 'full'
+            ? $totalAmount
+            : round($totalAmount * OrderRequirements::depositFraction($requirements['payment_policy'], $requirements['payment_policy_percent']), 2));
+
+        $gcashAccounts = PaymentMethod::where('store_id', $store->id)
+            ->where('is_active', true)
+            ->where('kind', 'gcash')
+            ->where(fn ($q) => $q->whereNull('store_branch_id')->when($branch, fn ($qq) => $qq->orWhere('store_branch_id', $branch->id)));
+
+        $gcash = null;
+        if ($amountDue > 0) {
+            // Payment is due up front but the shop has no GCash account to pay to: the order can't be placed yet.
+            if (! (clone $gcashAccounts)->exists()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => "You can't place this order yet. This shop hasn't set up a GCash account for payments.",
+                    'errors' => ['payment_method_id' => ['This shop has no GCash account yet.']],
+                ], 422);
+            }
+            $gcash = ! empty($validated['payment_method_id'])
+                ? (clone $gcashAccounts)->where('id', $validated['payment_method_id'])->first()
+                : null;
+            if (! $gcash) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Pick the shop\'s GCash account you paid to.',
+                    'errors' => ['payment_method_id' => ['Choose the GCash account.']],
+                ], 422);
+            }
+            if (empty($validated['payment_receipt'])) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Upload a screenshot of your GCash receipt.',
+                    'errors' => ['payment_receipt' => ['Upload your GCash receipt.']],
+                ], 422);
+            }
+        }
 
         $orderNumber = $this->generateOrderNumber($store);
-        $jobOrder = DB::transaction(function () use ($store, $orderNumber, $branch, $customerId, $service, $measurementId, $quantity, $validated, $totalAmount, $sheets, $customOrderData, $rush, $rushFee, $design) {
+        $jobOrder = DB::transaction(function () use ($store, $orderNumber, $branch, $customerId, $service, $package, $measurementId, $quantity, $validated, $totalAmount, $sheets, $customOrderData, $rush, $rushFee, $design, $gcash, $amountDue, $request) {
             $jobOrder = $store->jobOrders()->create([
             'order_number' => $orderNumber,
             'tracking_code' => $this->generateTrackingCode($store, $orderNumber),
@@ -776,6 +844,8 @@ class JobOrderController extends Controller
             'store_branch_id' => $branch?->id,
             'customer_id' => $customerId,
             'service_id' => $service->id,
+            // One job order for the whole set.
+            'service_package_id' => $package?->id,
             'measurement_id' => $measurementId,
             'quantity' => $quantity,
             // No garment_category: this order belongs to a service, and the legacy garment
@@ -801,6 +871,20 @@ class JobOrderController extends Controller
             'custom_order_data' => $customOrderData ?: null,
             ]);
 
+            // Same record as "Send payment proof" on My Orders: pending until the shop verifies the receipt.
+            if ($gcash) {
+                $jobOrder->payments()->create([
+                    'amount' => $amountDue,
+                    'payment_method' => 'gcash',
+                    'source' => 'online',
+                    'type' => Payment::inferType($jobOrder, $amountDue),
+                    'payment_method_id' => $gcash->id,
+                    'reference' => $validated['payment_reference'] ?? null,
+                    'recorded_by' => $request->user()->id,
+                    'receipt_path' => $validated['payment_receipt'],
+                ]);
+            }
+
             return $jobOrder;
         });
 
@@ -822,6 +906,10 @@ class JobOrderController extends Controller
         $storeOwner = $store->owner;
         if ($storeOwner) {
             $storeOwner->notify(new NewJobOrderNotification($jobOrder));
+            if ($gcash) {
+                // The receipt sent with the order waits for the shop's check (Payments → Verify).
+                $storeOwner->notify(new PaymentReceivedNotification($jobOrder, $amountDue, true));
+            }
         }
         $this->notifyManagersOfOnlineOrder($store, $jobOrder);
 
@@ -873,8 +961,12 @@ class JobOrderController extends Controller
     {
         $request->validate(['service_id' => ['required', 'integer', Rule::exists('services', 'id')->where('store_id', $store->id)]]);
         $service = $store->services()->find($request->input('service_id'));
+        // A combo package ordered as one set runs under the package's own requirements (same as the order itself).
+        $package = $request->filled('service_package_id')
+            ? \App\Models\ServicePackage::where('store_id', $store->id)->where('is_active', true)->find((int) $request->input('service_package_id'))
+            : null;
 
-        $requirements = OrderRequirements::forCustomer($store, [$service], $request->user()->id);
+        $requirements = OrderRequirements::forCustomer($store, [$package ?? $service], $request->user()->id);
 
         return response()->json([
             'success' => true,
@@ -1227,15 +1319,7 @@ class JobOrderController extends Controller
         $balance = (float) $validated['balance'];
         $initialPayment = $totalAmount - $balance;
 
-        // Cash the customer handed over for that first payment. Empty means the exact amount.
         $creationMethod = $validated['payment_method'] ?? 'cash';
-        $cashTendered = isset($validated['cash_tendered']) && $creationMethod === 'cash' && $initialPayment > 0
-            ? round((float) $validated['cash_tendered'], 2)
-            : null;
-        unset($validated['cash_tendered']);
-        if ($cashTendered !== null && $cashTendered < round($initialPayment, 2)) {
-            return response()->json(['message' => "Cash tendered can't be less than the amount being paid."], 422);
-        }
 
         // A zero total is an order still waiting for its quotation — not a paid one.
         if ($balance <= 0 && $totalAmount > 0) {
@@ -1400,8 +1484,6 @@ class JobOrderController extends Controller
             $jobOrder->payments()->create([
                 'amount' => $initialPayment,
                 'payment_method' => $creationMethod,
-                'cash_tendered' => $cashTendered,
-                'change_amount' => $cashTendered !== null ? round($cashTendered - $initialPayment, 2) : null,
                 'source' => 'walk_in',
                 'type' => $balance <= 0 ? 'full' : 'deposit',
                 'recorded_by' => $request->user()->id,
@@ -1511,6 +1593,16 @@ class JobOrderController extends Controller
         }
 
         $validated = $request->validated();
+        // A completed order is finished (team lead's rule): its stage can't move again (from the
+        // job page or the board). Notes and other fields can still be saved.
+        $newStatus = $validated['status'] ?? null;
+        if ($jobOrder->status === 'completed' && $newStatus !== null && $newStatus !== 'completed') {
+            return response()->json([
+                'success' => false,
+                'message' => "This order is already completed, so its stage can't be changed.",
+            ], 422);
+        }
+
         // Plain staff only work on production: notes, the completion photo and production-stage moves. The raw request is
         // checked, not just the validated fields, so a price or payment value sent along is refused instead of silently dropped.
         if (StaffJobUpdateGuard::appliesTo($request->user()) && StaffJobUpdateGuard::changesMoreThanProduction($jobOrder, $request->all())) {
@@ -1981,24 +2073,10 @@ class JobOrderController extends Controller
             // (see the pending-verification handling below). Cash needs no
             // proof: the money is physically in hand at the counter.
             'receipt_path' => [\Illuminate\Validation\Rule::requiredIf(fn () => $request->input('payment_method', 'cash') !== 'cash'), 'nullable', 'string', 'max:2048'],
-            'cash_tendered' => [\Illuminate\Validation\Rule::requiredIf(fn () => $request->input('payment_method', 'cash') === 'cash'), 'nullable', 'numeric', 'min:0'],
         ]);
 
         $paymentMethod = $validated['payment_method'] ?? 'cash';
         $paymentAmount = (float) $validated['amount'];
-
-        $cashTendered = null;
-        $changeAmount = null;
-        if ($paymentMethod === 'cash') {
-            $cashTendered = (float) $validated['cash_tendered'];
-            if ($cashTendered < $paymentAmount) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Cash tendered cannot be less than the amount being paid.',
-                ], 422);
-            }
-            $changeAmount = round($cashTendered - $paymentAmount, 2);
-        }
 
         // A GCash/bank reference number reused across two different orders
         // is exactly what a reused-screenshot scam looks like — the same
@@ -2026,8 +2104,23 @@ class JobOrderController extends Controller
             // Lock the row for the duration of the transaction so two payments
             // submitted at nearly the same time (e.g. two staff on the same job)
             // can't both read the same starting balance and overpay/double-count.
-            DB::transaction(function () use ($jobOrder, $paymentAmount, $paymentMethod, $isCash, $cashTendered, $changeAmount, $validated, $request) {
+            DB::transaction(function () use ($jobOrder, $paymentAmount, $paymentMethod, $isCash, $validated, $request) {
                 $locked = JobOrder::where('id', $jobOrder->id)->lockForUpdate()->firstOrFail();
+
+                // GCash/Maya payments still waiting for verification count against
+                // what's left (same rule as the customer's own "send payment"),
+                // or two waiting payments can add up to more than is owed and the
+                // second one could never be verified.
+                $pending = (float) $locked->payments()->whereNull('verified_at')->whereNull('rejected_at')->sum('amount');
+                $outstanding = round((float) $locked->balance - $pending, 2);
+                if ($paymentAmount > $outstanding + 0.005) {
+                    $peso = fn (float $v) => '₱'.number_format($v, 2);
+                    throw new \RuntimeException($pending > 0
+                        ? ($outstanding <= 0
+                            ? 'Nothing left to collect: '.$peso($pending).' is still waiting for verification. Verify or reject it first.'
+                            : $peso($pending).' is still waiting for verification, so only '.$peso($outstanding).' is left to collect.')
+                        : 'That is more than the remaining balance ('.$peso((float) $locked->balance).').');
+                }
 
                 // Cash is verified on the spot — the money is already in the
                 // till, so it applies to the balance immediately, same as
@@ -2037,21 +2130,11 @@ class JobOrderController extends Controller
                 // manager calls verifyPayment() below.
                 if ($isCash) {
                     $currentBalance = (float) $locked->balance;
-                    if ($paymentAmount > $currentBalance) {
-                        throw new \RuntimeException('Payment exceeds remaining balance');
-                    }
-
                     $newBalance = round($currentBalance - $paymentAmount, 2);
                     $locked->update([
                         'balance' => $newBalance,
                         'payment_status' => $newBalance <= 0 ? 'paid' : 'partial',
                     ]);
-                } else {
-                    // Still has to fit under the current balance so a customer
-                    // can't "pay" more than what's owed even before verification.
-                    if ($paymentAmount > (float) $locked->balance) {
-                        throw new \RuntimeException('Payment exceeds remaining balance');
-                    }
                 }
 
                 $locked->payments()->create([
@@ -2064,8 +2147,6 @@ class JobOrderController extends Controller
                     'recorded_by' => $request->user()->id,
                     'notes' => $validated['notes'] ?? null,
                     'receipt_path' => $validated['receipt_path'] ?? null,
-                    'cash_tendered' => $cashTendered,
-                    'change_amount' => $changeAmount,
                     'verified_at' => $isCash ? now() : null,
                     'verified_by' => $isCash ? $request->user()->id : null,
                 ]);
@@ -2813,6 +2894,10 @@ class JobOrderController extends Controller
 
         if ($denied = $this->branchAccessDenied($request, $jobOrder)) {
             return $denied;
+        }
+
+        if ($jobOrder->status === 'completed') {
+            return response()->json(['success' => false, 'message' => 'This order is already completed, so progress photos are closed.'], 422);
         }
 
         $validated = $request->validate([

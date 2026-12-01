@@ -150,6 +150,8 @@ Route::prefix('v1')->group(function () {
 
     Route::middleware(['auth:sanctum', 'throttle:authed'])->group(function () {
         Route::post('/auth/logout', [AuthController::class, 'logout']);
+        // A tab opened from a signed-in tab gets its own token (lib/tabSession.ts), so sign-outs stay per tab.
+        Route::post('/auth/tab-token', [AuthController::class, 'tabToken'])->middleware('throttle:20,1,tab-token');
         Route::get('/auth/me', [AuthController::class, 'me']);
 
         // A signed-in owner (account made through /owner-signups) submits their shop for review: identity,
@@ -535,6 +537,27 @@ Route::prefix('v1')->group(function () {
                 Route::put(STAFF_DETAIL_ROUTE, [StaffController::class, 'update']);
                 Route::delete(STAFF_DETAIL_ROUTE, [StaffController::class, 'destroy']);
 
+                // Services + Catalog Management write actions (team lead's rule): the dashboard shows
+                // "Services" and "Catalog Designs" to both store_owner and branch_manager and lets both
+                // add/edit them (useCanManageOfferings), so the writes live here. These are store-wide
+                // resources (no store_branch_id column), not scoped to the manager's own branch.
+                Route::post('/services', [ServiceController::class, 'store']);
+                Route::put('/services/{service}', [ServiceController::class, 'update']);
+                Route::delete('/services/{service}', [ServiceController::class, 'destroy']);
+                Route::post('/services/{service}/restore', [ServiceController::class, 'restore'])->whereNumber('service');
+                // Services → Discount: % off every tier between two dates (or remove it).
+                Route::put('/services/{service}/discount', [ServiceController::class, 'setDiscount']);
+                Route::delete('/services/{service}/discount', [ServiceController::class, 'removeDiscount']);
+                // Combo packages: create / edit / delete (owner + branch manager, like Services).
+                Route::post('/service-packages', [ServicePackageController::class, 'store']);
+                Route::put('/service-packages/{servicePackage}', [ServicePackageController::class, 'update']);
+                Route::delete('/service-packages/{servicePackage}', [ServicePackageController::class, 'destroy']);
+                // GET /catalog (list) and GET /catalog/{catalog} are served by the public routes at the
+                // bottom of this file (CatalogController shows owners/staff of THIS store the full data).
+                Route::post('/catalog', [CatalogController::class, 'store']);
+                Route::put('/catalog/{catalog}', [CatalogController::class, 'update']);
+                Route::delete('/catalog/{catalog}', [CatalogController::class, 'destroy']);
+
                 // Ratings lists for the Services / Catalog Analytics tabs, which branch managers see too.
                 Route::get('/service-reviews', [ServiceReviewController::class, 'indexForStore']);
                 Route::get('/catalog-item-reviews', [CatalogInteractionController::class, 'indexForStore']);
@@ -566,24 +589,9 @@ Route::prefix('v1')->group(function () {
 
             // Owner Only Access
             Route::middleware('role:store_owner')->group(function () {
-                // Services + catalog designs are shop-wide, so only the shop owner writes them. A branch manager
-                // (and staff) can read them: GET /services, /services/{service} in the shared group above, and
-                // GET /catalog + /catalog/{catalog} from the public routes at the bottom of this file
-                // (CatalogController shows owners / staff of THIS store the full data).
-                Route::post('/services', [ServiceController::class, 'store']);
-                Route::put('/services/{service}', [ServiceController::class, 'update']);
-                Route::delete('/services/{service}', [ServiceController::class, 'destroy']);
-                // Services → Discount: % off every tier between two dates (or remove it).
-                Route::put('/services/{service}/discount', [ServiceController::class, 'setDiscount']);
-                // Combo packages: create / edit / delete (owner + branch manager, like Services).
-                Route::post('/service-packages', [ServicePackageController::class, 'store']);
-                Route::put('/service-packages/{servicePackage}', [ServicePackageController::class, 'update']);
-                Route::delete('/service-packages/{servicePackage}', [ServicePackageController::class, 'destroy']);
-                Route::delete('/services/{service}/discount', [ServiceController::class, 'removeDiscount']);
-                Route::post('/services/{service}/restore', [ServiceController::class, 'restore'])->whereNumber('service');
-                Route::post('/catalog', [CatalogController::class, 'store']);
-                Route::put('/catalog/{catalog}', [CatalogController::class, 'update']);
-                Route::delete('/catalog/{catalog}', [CatalogController::class, 'destroy']);
+                // Welcome Guide: setup checklist + "seen" kept on the shop (StoreSetupController)
+                Route::get('/setup-progress', [\App\Http\Controllers\Api\V1\StoreSetupController::class, 'progress']);
+                Route::post('/welcome-seen', [\App\Http\Controllers\Api\V1\StoreSetupController::class, 'markWelcomeSeen']);
 
                 // Audit Logs
                 Route::get('/audit-logs', [AuditLogController::class, 'index']);
@@ -624,6 +632,7 @@ Route::prefix('v1')->group(function () {
             Route::post('/stores/{store}/branches', [StoreBranchController::class, 'store']);
             Route::post('/stores/{store}/branches/{branch}/manager', [StoreBranchController::class, 'assignManager']);
             Route::put('/stores/{store}/branches/{branch}/set-main', [StoreBranchController::class, 'setMain']);
+            Route::put('/stores/{store}/branches/{branch}/visibility', [StoreBranchController::class, 'setVisibility']);
             Route::delete('/stores/{store}/branches/{branch}', [StoreBranchController::class, 'destroy']);
 
             // Subscription Plan Billing
@@ -709,6 +718,7 @@ Route::prefix('v1')->group(function () {
 
             Route::get('/stores', [AdminStoreController::class, 'index']);
             Route::get('/stores/map', [AdminStoreController::class, 'map']);
+            Route::get('/stores/{store}', [AdminStoreController::class, 'show']); // details pop-up on Shops
             Route::put('/stores/{store}/approve', [AdminStoreController::class, 'approve']);
             Route::put('/stores/{store}/reject', [AdminStoreController::class, 'reject']);
 

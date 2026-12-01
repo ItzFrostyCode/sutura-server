@@ -218,14 +218,9 @@ class PublicBookingController extends Controller
 
         $kind = $validated['kind'];
 
-        // Measuring or altering something needs that something: a general visit can only be a consultation or "other".
-        if ($kind === 'shop' && in_array($validated['appointment_type'] ?? null, Appointment::TYPES_REQUIRING_SERVICE, true)) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Choose the service this visit is for. A general visit can only be a consultation or something else.',
-                'errors' => ['appointment_type' => ['Choose a service for a measurement or alteration visit.']],
-            ], 422);
-        }
+        // No service needed for any type (team lead's rule): a plain "Book Appointment" sends none and the shop
+        // sorts out the details at the visit; a service still comes through when the customer starts from a
+        // service, design or package.
 
         // A package stands in for its services: when none was picked, the package's first service is used.
         // A service visit needs the service or design it is for; a shop visit is none of those.
