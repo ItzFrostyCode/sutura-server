@@ -124,20 +124,30 @@ final class StandardSizeCharts
 
     /**
      * Resolves effective chart + visual guide + valid standard size tokens for a store
-     * and optional service (service overrides store overrides system default).
+     * and optional service. Which chart applies (2026-12-02): the service's own chart, else the size chart the shop
+     * assigned to it from its sizing library, else the service's older chart rows, else the shop's chart. With none of
+     * those the shop has no chart: `has_shop_chart` is false and `available_sizes` is empty, so no one is offered or
+     * held to made-up sizes. The built-in chart is still returned as a starting template for the chart editor.
      */
     public static function resolve(?Store $store, ?Service $service = null): array
     {
         $defaultUnit = $store?->default_measurement_unit ?: 'in';
         $chart = self::defaultChart($defaultUnit);
+        $hasShopChart = false;
 
         if ($store && is_array($store->standard_size_chart) && ! empty($store->standard_size_chart['rows'])) {
             $chart = self::normalizeChart($store->standard_size_chart, $defaultUnit, false);
+            $hasShopChart = true;
         }
 
         if ($service) {
+            $libraryChart = self::libraryChartFor($service);
             if (is_array($service->standard_size_chart) && ! empty($service->standard_size_chart['rows'])) {
                 $chart = self::normalizeChart($service->standard_size_chart, $chart['unit'], false);
+                $hasShopChart = true;
+            } elseif ($libraryChart !== null) {
+                $chart = self::normalizeChart($libraryChart, $chart['unit'], false);
+                $hasShopChart = true;
             } elseif (! empty($service->size_chart_rows) && is_array($service->size_chart_rows)) {
                 $cols = array_values(array_map(
                     fn ($c) => ['key' => self::slug((string) $c), 'label' => (string) $c, 'part' => 'both'],
@@ -165,6 +175,7 @@ final class StandardSizeCharts
                         'images' => [],
                         'is_default' => false,
                     ];
+                    $hasShopChart = true;
                 }
             }
         }
@@ -177,21 +188,97 @@ final class StandardSizeCharts
             $guide = self::normalizeGuide($service->size_guide, false);
         }
 
-        $availableSizes = array_values(array_unique(array_filter(array_map(
+        $availableSizes = $hasShopChart ? array_values(array_unique(array_filter(array_map(
             fn ($r) => trim((string) ($r['size'] ?? '')),
             (array) ($chart['rows'] ?? [])
-        ))));
-        if ($availableSizes === []) {
-            $availableSizes = self::DEFAULT_SIZES;
+        )))) : [];
+        $sizesByCut = [];
+        if ($hasShopChart) {
+            foreach (self::CUTS as $cut) {
+                $sizesByCut[$cut] = self::sizesForCut($chart, $cut);
+            }
         }
 
         return [
             'standard_size_chart' => $chart,
             'size_guide' => $guide,
+            'has_shop_chart' => $hasShopChart,
             'available_sizes' => $availableSizes,
+            // The sizes each cut can take (a Kids chart that stops at M offers no XL to a Kids person).
+            'sizes_by_cut' => $sizesByCut,
             'special_sizes' => self::SPECIAL_SIZES,
             'cuts' => self::CUTS,
         ];
+    }
+
+    /**
+     * The sizes one cut can take from a chart. Rows marked for that cut win; a chart whose rows are all Unisex (or that
+     * has Unisex rows and none for this cut) applies its Unisex rows to everyone. No cut given = every size on the chart.
+     *
+     * @return list<string>
+     */
+    public static function sizesForCut(array $chart, ?string $cut): array
+    {
+        $rows = array_values(array_filter((array) ($chart['rows'] ?? []), fn ($r) => is_array($r) && trim((string) ($r['size'] ?? '')) !== ''));
+        $sizesOf = fn (array $list) => array_values(array_unique(array_map(fn ($r) => trim((string) $r['size']), $list)));
+        $key = self::cutKey((string) $cut);
+        if ($key === '') {
+            return $sizesOf($rows);
+        }
+        $forCut = array_filter($rows, fn ($r) => self::cutKey((string) ($r['cut'] ?? 'Unisex')) === $key);
+        if ($forCut !== []) {
+            return $sizesOf($forCut);
+        }
+
+        return $sizesOf(array_filter($rows, fn ($r) => self::cutKey((string) ($r['cut'] ?? 'Unisex')) === 'unisex'));
+    }
+
+    /** "Men's", "mens", "MEN" → "men": how two spellings of a cut are compared. Blank stays blank. */
+    public static function cutKey(string $cut): string
+    {
+        $k = preg_replace('/[^a-z]/', '', mb_strtolower($cut));
+
+        return match ($k) {
+            'men', 'mens', 'male' => 'men',
+            'ladies', 'lady', 'women', 'womens', 'female' => 'ladies',
+            'kid', 'kids', 'children', 'child' => 'kids',
+            default => (string) $k,
+        };
+    }
+
+    /** The shop's spelling of a cut ("mens" → "Men's"), or null when it is not one of the shop's cuts. */
+    public static function canonicalCut(?string $cut): ?string
+    {
+        $key = self::cutKey((string) $cut);
+        if ($key === '') {
+            return null;
+        }
+        foreach (self::CUTS as $known) {
+            if (self::cutKey($known) === $key) {
+                return $known;
+            }
+        }
+
+        return null;
+    }
+
+    /** The size chart the shop assigned to this service from its sizing library (the first one with rows), if any. */
+    private static function libraryChartFor(Service $service): ?array
+    {
+        if (! $service->exists) {
+            return null;
+        }
+        $resources = $service->relationLoaded('sizingResources')
+            ? $service->sizingResources
+            : $service->sizingResources()->where('kind', 'size_chart')->get();
+        foreach ($resources as $resource) {
+            $chart = $resource->standard_size_chart;
+            if (($resource->kind ?? null) === 'size_chart' && is_array($chart) && ! empty($chart['rows'])) {
+                return $chart;
+            }
+        }
+
+        return null;
     }
 
     public static function normalizeChart(array $input, string $fallbackUnit = 'in', bool $isDefault = false): array

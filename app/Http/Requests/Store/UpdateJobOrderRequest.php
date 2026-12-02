@@ -36,7 +36,7 @@ class UpdateJobOrderRequest extends FormRequest
                 Rule::exists('measurements', 'id')->where('store_id', $store?->id),
             ],
             // balance/payment_status are intentionally NOT editable here — they must
-            // only move through JobOrderController@pay, which recomputes the balance
+            // only move through OrderPaymentController@pay, which recomputes the balance
             // from the current DB value inside one request instead of trusting
             // whatever stale figure the client happened to have loaded. Accepting
             // them here would let a stale tab silently overwrite a payment another
@@ -44,7 +44,7 @@ class UpdateJobOrderRequest extends FormRequest
             'status' => ['sometimes', Rule::in(JobOrder::STATUSES)],
             'cancellation_reason' => ['nullable', 'string', Rule::in(JobOrder::CANCELLATION_REASONS), 'required_if:status,cancelled'],
             'due_date' => ['nullable', 'date'],
-            // Time-of-day ETA, additive to due_date — see docs/REPAIR-WORKFLOW.md §6.
+            // Time-of-day ETA, additive to due_date.
             'estimated_ready_at' => ['nullable', 'date'],
             // Meaningful only when material_source = customer_supplied; the
             // request layer doesn't enforce that pairing (a caller could set it

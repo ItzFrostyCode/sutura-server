@@ -94,7 +94,7 @@ class JobOrder extends Model
         // Repair Override pipeline — same "no material committed until a
         // downpayment is logged" rule applies once a repair actually starts
         // (not at 'pending'/'queued', mirroring 'pending'/'design' being
-        // exempt above). docs/REPAIR-WORKFLOW.md §5.
+        // exempt above).
         'in_repair', 'qc_check',
     ];
 
@@ -112,7 +112,7 @@ class JobOrder extends Model
      * authorized store-side role after physically assessing it — meaningful
      * only when material_source = 'customer_supplied'. The system records
      * the fact only; liability/compensation decisions are never derived from
-     * this value. See docs/EMERGENCY-WORKFLOW.md §7.
+     * this value.
      */
     public const CUSTOMER_MATERIAL_STATUSES = ['safe', 'damaged', 'lost', 'returned'];
 
@@ -195,8 +195,7 @@ class JobOrder extends Model
         // Eloquent's full datetime format on save, silently writing a
         // "00:00:00" time component into a column declared as a pure DATE.
         'due_date' => 'date:Y-m-d',
-        // Time-of-day granularity due_date deliberately doesn't have — see
-        // docs/REPAIR-WORKFLOW.md §6. A real 'datetime' cast here on purpose,
+        // Time-of-day granularity due_date deliberately doesn't have. A real 'datetime' cast here on purpose,
         // unlike due_date above.
         'estimated_ready_at' => 'datetime',
         'fitting_ready_at' => 'datetime',
@@ -408,6 +407,29 @@ class JobOrder extends Model
             ->orWhereHas('assignees', fn ($a) => $a->where('user_id', $userId)));
     }
 
+    /**
+     * The orders a shop account may see in a list (the Orders list and the Sizes page use the same rule): staff and
+     * branch managers pinned to a branch see that branch only, else the branch asked for; plain staff see only the
+     * orders assigned to them.
+     */
+    public function scopeVisibleToShopUser($query, User $user, $requestedBranchId = null)
+    {
+        $branchId = null;
+        if (! $user->hasRole('store_owner') && $user->staffProfile?->store_branch_id) {
+            $branchId = $user->staffProfile->store_branch_id;
+        } elseif ($requestedBranchId) {
+            $branchId = $requestedBranchId;
+        }
+        if ($branchId) {
+            $query->where('store_branch_id', $branchId);
+        }
+        if (! $user->hasRole('store_owner') && ! $user->hasRole('branch_manager') && $user->hasRole('staff')) {
+            $query->assignedTo($user->id);
+        }
+
+        return $query;
+    }
+
     /** Whether a plain staff account may open or update this order (owner and branch manager always may). */
     public function staffMayWorkOn(User $user): bool
     {
@@ -516,8 +538,7 @@ class JobOrder extends Model
      * ready_for_pickup -> completed) instead of the full custom-tailoring
      * one. Read-only signal only — this model does not itself drive any
      * automatic status transition; which stage a repair job is actually in
-     * remains a Staff/Owner operational decision (docs/REPAIR-WORKFLOW.md §5,
-     * docs/STAFF-WORKFLOW.md §8, cross-role dependency).
+     * remains a Staff/Owner operational decision.
      */
     /**
      * Whether moving into $status needs the 50% downpayment first. Repairs

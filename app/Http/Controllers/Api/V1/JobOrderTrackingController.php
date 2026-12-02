@@ -34,7 +34,7 @@ class JobOrderTrackingController extends Controller
                 // A combo package order (one job order for the whole set): its name and what it includes.
                 'servicePackage:id,name', 'servicePackage.services:services.id,services.name',
                 // Only the still-unverified GCash/PayMaya rows — these never
-                // touched balance/payment_status (JobOrderController::pay()),
+                // touched balance/payment_status (OrderPaymentController::pay()),
                 // so without this the customer sees no acknowledgement at
                 // all that their payment was received while it waits on the
                 // shop to confirm it.

@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\V1\Concerns\ChecksOrderAccess;
 use App\Http\Controllers\Controller;
 use App\Models\JobOrder;
 use App\Models\Store;
+use App\Support\JobOrderUpdate;
 use App\Support\OrderFlowPresenter;
 use App\Support\ProductionLine;
 use Illuminate\Http\JsonResponse;
@@ -14,7 +15,7 @@ use Illuminate\Http\Request;
 /**
  * Moving an order along while it is being made: Next, Back one step, Put on hold, Resume. Each one is instant
  * (no draft to save) and open to the owner, branch managers and staff of the branch. They all go through
- * JobOrderController::applyUpdate, so a move has exactly the same gates, stamps, staff attribution and
+ * App\Support\JobOrderUpdate, so a move has exactly the same gates, stamps, staff attribution and
  * notifications as a status change. The line itself is App\Support\ProductionLine.
  */
 class OrderProductionController extends Controller
@@ -83,7 +84,7 @@ class OrderProductionController extends Controller
     private function move(Request $request, Store $store, JobOrder $job, string $to, string $audit, string $message, array $extra = []): JsonResponse
     {
         $from = $job->status;
-        $res = app(JobOrderController::class)->applyUpdate($request, $store, $job, ['status' => $to] + $extra);
+        $res = (new JobOrderUpdate($store, $request->user(), $job, ['status' => $to] + $extra))->apply();
         if ($res->getStatusCode() >= 400) {
             return $res;
         }

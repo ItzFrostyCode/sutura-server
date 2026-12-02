@@ -45,7 +45,9 @@ class PricingOptionUnitTest extends TestCase
         $this->owner->roles()->attach($ownerRole);
         $this->customer = User::factory()->create();
         $this->customer->roles()->attach($customerRole);
-        $this->store = Store::create(['owner_id' => $this->owner->id, 'name' => 'Uniform Shop', 'slug' => 'uniform-shop', 'address' => '1 St', 'city' => 'Davao', 'province' => 'Davao del Sur', 'status' => 'approved']);
+        $this->store = Store::create(['owner_id' => $this->owner->id, 'name' => 'Uniform Shop', 'slug' => 'uniform-shop', 'address' => '1 St', 'city' => 'Davao', 'province' => 'Davao del Sur', 'status' => 'approved',
+            // The shop's own size chart (since 2026-12-02 sizes are only taken from a chart the shop set).
+            'standard_size_chart' => ['unit' => 'in', 'rows' => array_map(fn ($s) => ['size' => $s, 'cut' => 'Unisex', 'values' => []], ['XS', 'S', 'M', 'L', 'XL', 'XXL'])]]);
         StoreBranch::create(['store_id' => $this->store->id, 'name' => 'Main', 'slug' => 'main', 'address' => '1 St', 'city' => 'Davao City', 'is_main' => true, 'status' => 'active', 'verification_status' => 'verified']);
         $this->service = Service::create(['store_id' => $this->store->id, 'name' => 'School Uniform', 'base_price' => 300, 'measurement_requirement' => 'shop']);
         $this->top = $this->service->pricing()->create(['label' => 'Top only', 'amount' => 350, 'covers' => 'top', 'sold_as' => 'garment']);

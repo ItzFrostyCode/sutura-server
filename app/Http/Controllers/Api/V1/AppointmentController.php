@@ -20,6 +20,7 @@ use App\Notifications\AppointmentPaymentStatusNotification;
 use App\Notifications\AppointmentStatusNotification;
 use App\Notifications\StoreActivityNotification;
 use App\Support\BranchPin;
+use App\Support\ShopActivityNotifier;
 use App\Support\WalkInCustomer;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -72,13 +73,6 @@ class AppointmentController extends Controller
     }
 
     /**
-     * Notifies the store owner's own in-app bell whenever staff or a branch
-     * manager makes a change on their behalf — mirrors
-     * JobOrderController::notifyOwnerOfActivity() exactly, for the same
-     * reason: the owner performing the change themselves already knows what
-     * they just did, so this only fires for other actors.
-     */
-    /**
      * Tells the staff member an appointment is assigned to about a change to
      * it (new time, cancelled) — they planned their day around it. Never the
      * person who made the change.
@@ -95,47 +89,6 @@ class AppointmentController extends Controller
                 $type, $title, $message, '/dashboard/appointments', ['appointment_id' => $appointment->id]
             ));
             Cache::driver('file')->forget("user_notifications_{$staff->id}");
-        }
-    }
-
-    private function notifyOwnerOfActivity(Request $request, Store $store, array $payload, ?Appointment $appointment = null): void
-    {
-        $actor = $request->user();
-
-        // Notify store owner (skip only if the owner themselves performed this action in the dashboard)
-        if (! $store->owner_id || (int) $actor->id !== (int) $store->owner_id) {
-            $owner = $store->owner;
-            if ($owner) {
-                $owner->notify(new StoreActivityNotification(
-                    $payload['type'],
-                    $payload['title'],
-                    $payload['message'],
-                    $payload['url'],
-                    $payload['extra'] ?? []
-                ));
-                Cache::driver('file')->forget("user_notifications_{$owner->id}");
-            }
-        }
-
-        // Also notify branch manager(s) of this branch if an appointment context is present
-        $branchId = $appointment?->store_branch_id;
-        if ($branchId) {
-            $branchManagers = User::whereHas('staffProfile', function ($q) use ($store, $branchId) {
-                $q->where('store_id', $store->id)
-                    ->where('store_branch_id', $branchId)
-                    ->where('is_branch_manager', true);
-            })->where('id', '!=', $actor->id)->get();
-
-            foreach ($branchManagers as $manager) {
-                $manager->notify(new StoreActivityNotification(
-                    $payload['type'],
-                    $payload['title'],
-                    $payload['message'],
-                    $payload['url'],
-                    $payload['extra'] ?? []
-                ));
-                Cache::driver('file')->forget("user_notifications_{$manager->id}");
-            }
         }
     }
 
@@ -266,7 +219,7 @@ class AppointmentController extends Controller
                 : 'the scheduled time';
 
             $this->notifyAssignedStaff($request, $appointment, 'appointment_cancelled', 'Appointment Cancelled', "{$customerName} cancelled their appointment.");
-            $this->notifyOwnerOfActivity($request, $store, [
+            ShopActivityNotifier::send($request->user(), $store, [
                 'type' => 'appointment_cancelled',
                 'title' => 'Appointment Cancelled',
                 'message' => "{$customerName} cancelled their appointment scheduled for {$scheduledFormatted}.",
@@ -351,7 +304,7 @@ class AppointmentController extends Controller
         }
 
         $this->notifyAssignedStaff($request, $appointment, 'appointment_rescheduled', 'Appointment Time Changed', "{$request->user()->name} moved their appointment to ".$scheduledAt->format('M j, Y g:i A').'.');
-        $this->notifyOwnerOfActivity($request, $store, [
+        ShopActivityNotifier::send($request->user(), $store, [
             'type' => 'appointment_rescheduled',
             'title' => $wasApproved ? 'Customer Asked to Move Their Appointment' : 'Customer Picked a New Time',
             'message' => "{$request->user()->name} ".($wasApproved ? 'asked to move their appointment to ' : 'moved their request to ').$scheduledAt->format('M j, Y g:i A').($wasApproved ? '. Approve the new time.' : '.'),
@@ -933,7 +886,7 @@ class AppointmentController extends Controller
             null,
             $request->user()
         ));
-        $this->notifyOwnerOfActivity($request, $store, [
+        ShopActivityNotifier::send($request->user(), $store, [
             'type' => 'appointment_follow_up_created',
             'title' => 'Follow-Up Appointment Scheduled',
             'message' => "A follow-up {$appointment->appointment_type} was scheduled for {$appointment->customer?->name}.",
@@ -1228,7 +1181,7 @@ class AppointmentController extends Controller
                     if (! $sharedContentChanged && $isRescheduled && ! ($statusChanged && $newStatus === 'confirmed')) {
                         $this->notifyAssignedStaff($request, $appointment, 'appointment_rescheduled', 'Appointment Time Changed', "Appointment for {$customer->name} is now ".$appointment->scheduled_at?->format('M j, Y g:i A').'.');
                         $customer->notify(new AppointmentStatusNotification($appointment, 'rescheduled', null, $request->user()));
-                        $this->notifyOwnerOfActivity($request, $store, [
+                        ShopActivityNotifier::send($request->user(), $store, [
                             'type' => 'appointment_rescheduled',
                             'title' => 'Appointment Rescheduled',
                             'message' => "Appointment for {$customer->name} was rescheduled.",
@@ -1240,7 +1193,7 @@ class AppointmentController extends Controller
                         if ($newStatus !== 'in_progress') {
                             $customer->notify(new AppointmentStatusNotification($appointment, $newStatus, null, $request->user()));
                         }
-                        $this->notifyOwnerOfActivity($request, $store, [
+                        ShopActivityNotifier::send($request->user(), $store, [
                             'type' => 'appointment_'.$newStatus,
                             'title' => 'Appointment Updated',
                             'message' => "Appointment for {$customer->name} is now {$newStatus}.",
@@ -1420,7 +1373,7 @@ class AppointmentController extends Controller
         $newStatus = $updateData['status'];
         if ($customer) {
             $customer->notify(new AppointmentStatusNotification($appointment, $newStatus, null, $request->user()));
-            $this->notifyOwnerOfActivity($request, $store, [
+            ShopActivityNotifier::send($request->user(), $store, [
                 'type' => 'appointment_'.$newStatus,
                 'title' => $newStatus === 'no_show' ? 'Customer Did Not Come' : 'Appointment Completed',
                 'message' => $newStatus === 'no_show' ? "{$customer->name} did not come to their appointment." : "Appointment for {$customer->name} was marked completed.",
@@ -1567,7 +1520,7 @@ class AppointmentController extends Controller
             if ($customer) {
                 $customer->notify(new AppointmentStatusNotification($appointment, 'cancelled', null, $request->user()));
                 $this->notifyAssignedStaff($request, $appointment, 'appointment_cancelled', 'Appointment Cancelled', "Appointment for {$customer->name} was cancelled.");
-                $this->notifyOwnerOfActivity($request, $store, [
+                ShopActivityNotifier::send($request->user(), $store, [
                     'type' => 'appointment_cancelled',
                     'title' => 'Appointment Cancelled',
                     'message' => "Appointment for {$customer->name} was cancelled.",

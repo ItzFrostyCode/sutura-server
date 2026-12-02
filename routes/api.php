@@ -18,7 +18,9 @@ use App\Http\Controllers\Api\V1\CatalogController;
 use App\Http\Controllers\Api\V1\CatalogInteractionController;
 use App\Http\Controllers\Api\V1\CustomerController;
 use App\Http\Controllers\Api\V1\FileUploadController;
+use App\Http\Controllers\Api\V1\CustomerJobOrderController;
 use App\Http\Controllers\Api\V1\JobOrderController;
+use App\Http\Controllers\Api\V1\OrderPaymentController;
 use App\Http\Controllers\Api\V1\JobOrderRosterController;
 use App\Http\Controllers\Api\V1\JobOrderTrackingController;
 use App\Http\Controllers\Api\V1\MapLinkController;
@@ -223,19 +225,19 @@ Route::prefix('v1')->group(function () {
         // booking, claim or payment screen that already needs one). The URL keeps its old /public/ path.
         Route::post('/public/stores/{store:slug}/upload-receipt', [FileUploadController::class, 'uploadPublicReceipt'])->middleware('throttle:uploads');
         Route::post('/public/stores/{store:slug}/upload-reference-image', [FileUploadController::class, 'uploadPublicReferenceImage'])->middleware('throttle:uploads');
-        Route::post('/stores/{store:slug}/repair-requests', [JobOrderController::class, 'customerRepairRequest']);
+        Route::post('/stores/{store:slug}/repair-requests', [CustomerJobOrderController::class, 'repairRequest']);
         // A general request for a made-to-measure garment or service, with no appointment and no catalog design.
-        Route::post('/stores/{store:slug}/order-requests', [JobOrderController::class, 'customerOrderRequest'])->middleware('throttle:sensitive-writes');
+        Route::post('/stores/{store:slug}/order-requests', [CustomerJobOrderController::class, 'orderRequest'])->middleware('throttle:sensitive-writes');
         // An online order of a store service from the service detail page (the page's "Online Order" button):
         // up-front GCash payment included, and the shop runs it through the normal confirm/quote/verify pipeline.
-        Route::post('/stores/{store:slug}/service-orders', [JobOrderController::class, 'customerServiceOrder'])->middleware('throttle:sensitive-writes');
+        Route::post('/stores/{store:slug}/service-orders', [CustomerJobOrderController::class, 'serviceOrder'])->middleware('throttle:sensitive-writes');
         // Bulk roster spreadsheet validation & chunked import status (customer side).
         Route::post('/public/stores/{store:slug}/roster-imports/preview', [JobOrderRosterController::class, 'previewImport'])->middleware('throttle:uploads');
         Route::get('/public/stores/{store:slug}/roster-imports/{import}', [JobOrderRosterController::class, 'importStatus']);
         Route::get('/public/stores/{store:slug}/roster-imports/{import}/errors', [JobOrderRosterController::class, 'downloadErrors']);
         // The customer's own effective payment policy for that wizard's payment step — the server-side
         // trusted-customer waiver is applied here, so the client never learns the trust flag itself.
-        Route::get('/stores/{store:slug}/service-order/payment-policy', [JobOrderController::class, 'customerServiceOrderPaymentPolicy']);
+        Route::get('/stores/{store:slug}/service-order/payment-policy', [CustomerJobOrderController::class, 'paymentPolicy']);
 
         // My Orders / My Appointments — cross-store, for whoever is logged
         // in (Objective 5: "customers monitor their order progress from
@@ -330,6 +332,8 @@ Route::prefix('v1')->group(function () {
                 Route::get('/jobs', [JobOrderController::class, 'index']);
                 Route::get(JOB_DETAIL_ROUTE, [JobOrderController::class, 'show']);
                 Route::get('/jobs/{jobOrder}/roster', [JobOrderRosterController::class, 'index']);
+                // Sizes page: how many of each size the orders in one status group need (no money; same orders as the list).
+                Route::get('/size-summary', [JobOrderRosterController::class, 'storeSizes']);
                 Route::post('/jobs/{jobOrder}/roster', [JobOrderRosterController::class, 'upsertRecipient']);
                 Route::post('/jobs/{jobOrder}/roster/{recipient}/duplicate', [JobOrderRosterController::class, 'duplicateRecipient']);
                 Route::delete('/jobs/{jobOrder}/roster/{recipient}', [JobOrderRosterController::class, 'destroyRecipient']);
@@ -483,19 +487,19 @@ Route::prefix('v1')->group(function () {
                 // fabric -- never a stock, supplier or purchase record (thesis Limitations).
                 Route::post('/jobs/{jobOrder}/materials', [OrderFlowController::class, 'setMaterials']);
                 Route::post('/jobs/{jobOrder}/customer-items', [OrderFlowController::class, 'assessCustomerItems']);
-                Route::post('/jobs/{jobOrder}/pay', [JobOrderController::class, 'pay']);
-                Route::post('/jobs/{jobOrder}/discount', [JobOrderController::class, 'applyDiscount'])->middleware('branch.permission:discount');
-                Route::delete('/jobs/{jobOrder}/discount', [JobOrderController::class, 'removeDiscount'])->middleware('branch.permission:discount');
+                Route::post('/jobs/{jobOrder}/pay', [OrderPaymentController::class, 'pay']);
+                Route::post('/jobs/{jobOrder}/discount', [OrderPaymentController::class, 'applyDiscount'])->middleware('branch.permission:discount');
+                Route::delete('/jobs/{jobOrder}/discount', [OrderPaymentController::class, 'removeDiscount'])->middleware('branch.permission:discount');
                 // "No downpayment for this order" (a customer the shop knows) — owner/manager only, audit-logged.
-                Route::post('/jobs/{jobOrder}/deposit-waiver', [JobOrderController::class, 'depositWaiver'])->middleware('branch.permission:deposit_waiver');
+                Route::post('/jobs/{jobOrder}/deposit-waiver', [OrderPaymentController::class, 'depositWaiver'])->middleware('branch.permission:deposit_waiver');
                 // The service's rules are the order's starting values: the owner / manager can change them for one order, with a reason.
                 Route::put('/jobs/{jobOrder}/rules', [\App\Http\Controllers\Api\V1\OrderRulesController::class, 'update']);
                 // A group order whose people pay at different times is split into linked orders (batches).
                 Route::post('/jobs/{jobOrder}/split', [\App\Http\Controllers\Api\V1\OrderBatchController::class, 'split'])->middleware('throttle:sensitive-writes');
-                Route::post('/jobs/{jobOrder}/payments/{payment}/reject', [JobOrderController::class, 'rejectPayment'])->middleware('branch.permission:payment_verification');
-                Route::post('/jobs/{jobOrder}/payments/{payment}/verify', [JobOrderController::class, 'verifyPayment'])->middleware('branch.permission:payment_verification');
+                Route::post('/jobs/{jobOrder}/payments/{payment}/reject', [OrderPaymentController::class, 'rejectPayment'])->middleware('branch.permission:payment_verification');
+                Route::post('/jobs/{jobOrder}/payments/{payment}/verify', [OrderPaymentController::class, 'verifyPayment'])->middleware('branch.permission:payment_verification');
                 // Collect Payments → Digital Receipts: non-cash job-order payments to check.
-                Route::get('/job-payments', [JobOrderController::class, 'jobPayments']);
+                Route::get('/job-payments', [OrderPaymentController::class, 'jobPayments']);
                 Route::post('/jobs/{jobOrder}/reject', [JobOrderController::class, 'rejectOrder']);
                 // The team lead's board: approve a pending order (due date, staff, rush) straight into production.
                 Route::post('/jobs/{jobOrder}/approve', [JobOrderController::class, 'approveOrder']);
@@ -509,7 +513,7 @@ Route::prefix('v1')->group(function () {
                 Route::post('/claims/{claim}/offer-repair', [\App\Http\Controllers\Api\V1\OrderClaimDecisionController::class, 'offerRepair'])->middleware(['throttle:sensitive-writes', 'branch.permission:workmanship']);
                 Route::post('/claims/{claim}/respond', [\App\Http\Controllers\Api\V1\OrderClaimDecisionController::class, 'shopRespond'])->middleware(['throttle:sensitive-writes', 'branch.permission:workmanship']);
                 Route::post('/claims/{claim}/refund', [\App\Http\Controllers\Api\V1\OrderClaimDecisionController::class, 'refund'])->middleware(['throttle:sensitive-writes', 'branch.permission:refund_approval']);
-                Route::put('/jobs/{jobOrder}/payments/{payment}', [JobOrderController::class, 'updatePayment'])->middleware('branch.permission:payment_correction');
+                Route::put('/jobs/{jobOrder}/payments/{payment}', [OrderPaymentController::class, 'updatePayment'])->middleware('branch.permission:payment_correction');
                 Route::post('/jobs/{jobOrder}/notify-customer', [JobOrderController::class, 'notifyCustomer']);
 
                 // Ordering flow: price the order, plan tailors, confirm it, and record a cancellation refund.

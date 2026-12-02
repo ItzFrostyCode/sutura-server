@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\Store;
+use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -41,6 +42,18 @@ class FileUploadController extends Controller
         return config('filesystems.upload_disk', 'public');
     }
 
+    /**
+     * The public link of a stored file. Storage::disk() is typed as the Filesystem contract, which has no url(); the
+     * disk it returns is a FilesystemAdapter, which does. Saying so here keeps the editor from flagging url().
+     */
+    private static function publicUrl(string $path): string
+    {
+        /** @var FilesystemAdapter $disk */
+        $disk = Storage::disk(self::uploadDisk());
+
+        return $disk->url($path);
+    }
+
     public function store(Request $request, Store $store): JsonResponse
     {
         $request->validate([
@@ -57,7 +70,7 @@ class FileUploadController extends Controller
             return response()->json([
                 'success' => true,
                 'data' => [
-                    'url' => Storage::disk(self::uploadDisk())->url($path),
+                    'url' => self::publicUrl($path),
                 ],
             ]);
         }
@@ -84,7 +97,7 @@ class FileUploadController extends Controller
             return response()->json([
                 'success' => true,
                 'data' => [
-                    'url' => Storage::disk(self::uploadDisk())->url($path),
+                    'url' => self::publicUrl($path),
                 ],
             ]);
         }
@@ -108,7 +121,7 @@ class FileUploadController extends Controller
             return response()->json([
                 'success' => true,
                 'data' => [
-                    'url' => Storage::disk(self::uploadDisk())->url($path),
+                    'url' => self::publicUrl($path),
                 ],
             ]);
         }
@@ -136,7 +149,7 @@ class FileUploadController extends Controller
             return response()->json([
                 'success' => true,
                 'data' => [
-                    'url' => Storage::disk(self::uploadDisk())->url($path),
+                    'url' => self::publicUrl($path),
                 ],
             ]);
         }

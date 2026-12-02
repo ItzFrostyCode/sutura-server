@@ -60,7 +60,7 @@ class ProfileController extends Controller
         ]);
         if (! empty($data['phone'])) {
             $normalized = \App\Support\PhoneNumber::normalize($data['phone']);
-            abort_if($normalized === null, 422, 'Enter a valid contact number, like 0917 123 4567 or +639171234567.');
+            abort_if($normalized === null, 422, 'Enter a valid contact number, like 0917 123 4567.');
             $data['phone'] = $normalized;
         }
         $request->user()->update($data);

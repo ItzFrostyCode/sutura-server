@@ -50,6 +50,8 @@ class CustomerServiceOrderTest extends TestCase
             'city' => 'Manila',
             'province' => 'Metro Manila',
             'status' => 'approved',
+            // The shop's own size chart (since 2026-12-02 sizes are only taken from a chart the shop set).
+            'standard_size_chart' => ['unit' => 'in', 'rows' => array_map(fn ($s) => ['size' => $s, 'cut' => 'Unisex', 'values' => []], ['XS', 'S', 'M', 'L', 'XL', 'XXL'])],
         ]);
 
         $this->customer = User::factory()->create();
@@ -240,9 +242,11 @@ class CustomerServiceOrderTest extends TestCase
 
         $this->assertSame(2900.0, (float) $job->total_amount, '2 sets and 1 blouse, not 3 sets');
         $this->assertEquals([['label' => 'Complete set', 'unit' => 1150.0, 'qty' => 2], ['label' => 'Blouse only', 'unit' => 600.0, 'qty' => 1]], $job->custom_order_data['price_lines']);
-        $rows = $job->custom_order_data['team_roster'];
-        $this->assertSame(['both', 'both', 'top'], array_column($rows, 'measure_area'), 'The part follows the option, whatever the client sent');
-        $this->assertSame('Blouse only', $rows[2]['option']);
+        // The people are kept in the order's lines only (2026-12-02), not in a JSON team list beside them.
+        $this->assertNull($job->custom_order_data['team_roster'] ?? null);
+        $lines = $job->orderItems()->orderBy('id')->get();
+        $this->assertSame(['both', 'both', 'top'], $lines->pluck('garment_part')->all(), 'The part follows the option, whatever the client sent');
+        $this->assertSame('Blouse only', $lines[2]->option_label);
         $this->assertArrayNotHasKey('item_rate', $job->custom_order_data, 'No single price when people differ');
 
         $other = \App\Models\ServicePricing::create(['service_id' => Service::create(['store_id' => $this->store->id, 'name' => 'Other', 'base_price' => 1])->id, 'label' => 'Elsewhere', 'amount' => 1]);
@@ -324,7 +328,7 @@ class CustomerServiceOrderTest extends TestCase
             ['player_name' => 'Ana', 'size' => 'M', 'extra' => ['Cut' => "Ladies'"]],
             ['player_name' => 'Ben', 'size' => 'L'],
         ]])->assertStatus(201)->json('data.id'));
-        $this->assertSame("Ladies'", $group->custom_order_data['team_roster'][0]['cut']);
+        $this->assertSame("Ladies'", $group->orderItems()->orderBy('id')->first()->cut);
     }
 
     public function test_the_payment_policy_endpoint_tells_the_customer_their_rush_percent(): void

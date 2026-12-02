@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Support\Facades\Storage;
 
 /** Key/value settings an admin edits (the GCash account shops pay to). */
@@ -30,11 +31,13 @@ class PlatformSetting extends Model
     public static function gcash(): array
     {
         $qr = self::read('gcash_qr_path');
+        /** @var FilesystemAdapter $disk Storage::disk() is typed as the Filesystem contract, which has no url(). */
+        $disk = Storage::disk('public');
 
         return [
             'name' => self::read('gcash_name'),
             'number' => self::read('gcash_number'),
-            'qr_url' => $qr ? Storage::disk('public')->url($qr) : null,
+            'qr_url' => $qr ? $disk->url($qr) : null,
         ];
     }
 }

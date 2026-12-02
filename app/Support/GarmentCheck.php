@@ -22,9 +22,14 @@ final class GarmentCheck
     /** Statuses the work moves into; none of them may start before the check is settled. */
     private const WORK = ['in_repair', 'qc_check', 'ready_for_pickup', 'completed'];
 
+    /**
+     * Online work on the customer's own garment: a repair or an alteration. Both are asked for, because a repair
+     * request stays an "alteration" to isRepairOnly() until it reaches the repair line (queued); checking
+     * isRepairOnly() alone switched this check off for every new online request (2026-11-20 to 2026-12-02).
+     */
     public static function applies(JobOrder $job): bool
     {
-        return $job->isRepairOnly() && $job->intake_channel === 'online';
+        return $job->intake_channel === 'online' && ($job->isRepairOnly() || $job->isAlterationOnly());
     }
 
     /** @return array<string,mixed>|null */

@@ -150,7 +150,7 @@ class CatalogOrderController extends Controller
         $validated['status'] = 'ready';
         $validated['fulfillment_type'] = 'pickup';
 
-        // Same reused-screenshot protection as JobOrderController@pay —
+        // Same reused-screenshot protection as OrderPaymentController@pay —
         // now that this endpoint actually records a reference (see above),
         // it needs the same check, and has to look across all three real
         // payment surfaces at this store (job order payments, other walk-in
@@ -238,7 +238,7 @@ class CatalogOrderController extends Controller
      * walk-in order (e.g. a repeat customer) — not a standing coupon/promo
      * code. Catalog orders have no separate balance column, so the discount
      * reduces total_amount directly. Logged to the audit trail, same pattern
-     * as JobOrderController::applyDiscount / AppointmentController's audit entries.
+     * as OrderPaymentController::applyDiscount / AppointmentController's audit entries.
      */
     public function applyDiscount(Request $request, $storeId, $orderId)
     {
@@ -257,7 +257,7 @@ class CatalogOrderController extends Controller
         $discountAmount = (float) $validated['amount'];
 
         // Lock the row for the duration of the transaction, same as
-        // JobOrderController@applyDiscount — without it, two discounts
+        // OrderPaymentController@applyDiscount — without it, two discounts
         // applied to the same walk-in order at nearly the same time could
         // both read the same starting total_amount and both apply on top
         // of it, silently discounting twice instead of stacking correctly.

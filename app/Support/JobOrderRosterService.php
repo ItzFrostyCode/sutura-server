@@ -169,6 +169,11 @@ final class JobOrderRosterService
             return self::fail('recipients', 'Add at least one recipient and garment before submitting.');
         }
 
+        // Every chart size must be on the service's chart for that person's cut (one rule for every way in).
+        if ($problem = self::sizeProblem($service, $store, $itemsData)) {
+            return self::fail($problem[0], $problem[1]);
+        }
+
         // Validate referenced measurement IDs in one batch query.
         $measurementIds = array_values(array_unique(array_filter(array_map(
             fn ($item) => $item['measurement_id'] ?? null,
@@ -479,10 +484,17 @@ final class JobOrderRosterService
             'standard_count' => (int) ($totals->standard_count ?? 0),
             'saved_count' => (int) ($totals->saved_count ?? 0),
             'shop_count' => (int) ($totals->shop_count ?? 0),
+            // Older flat counts, kept for screens that still read them. They mix cuts and parts; the counts to work
+            // from are in `sizes` (SizeSummary: per service, part, cut and size, chart sizes apart from measured ones).
             'size_breakdown' => $sizeBreakdown,
             'part_breakdown' => $partBreakdown,
             'cut_breakdown' => $cutBreakdown,
+            'version' => SizeSummary::VERSION,
+            'sizes' => SizeSummary::forOrder($job),
         ];
+        if (self::isItemizedSingle($job)) {
+            $summary['itemized_single'] = true;
+        }
 
         $customData = (array) ($job->custom_order_data ?? []);
         if ($recipientsCount > 0) {
@@ -497,6 +509,112 @@ final class JobOrderRosterService
         ])->saveQuietly();
 
         return $summary;
+    }
+
+    /**
+     * One line for an order made for one person (2026-12-02), so the size counts include every order, not only group
+     * and multi-garment ones. It is built from what the order already holds: what it covers (measure_area), the cut,
+     * how the person was sized (measurement_source) and the size the order screen wrote ("M", or "M / L" for a top and
+     * a bottom), or the linked measurement profile. Nothing is guessed: a set's bottom with no size stays without one,
+     * and shows as "size missing".
+     *
+     * The order is marked `itemized_single` (in roster_summary), so the screens and checks made for one-person orders keep working as
+     * before (readiness, the order page, the measurement profile sync). Called again after the order is edited; it
+     * replaces its own line. Orders with people, several lines, or a repair are left alone.
+     */
+    public static function itemizeSingleOrder(JobOrder $job, Store $store): void
+    {
+        $job->refresh();
+        $data = (array) ($job->custom_order_data ?? []);
+        $service = $job->service;
+        if (! $service || $job->isRepairOnly()) {
+            return;
+        }
+        $mine = self::isItemizedSingle($job);
+        if (! $mine && ($job->orderItems()->exists() || $job->recipients()->exists())) {
+            return;
+        }
+        if (! empty($data['team_roster']) || ($data['order_mode'] ?? null) === 'bulk' || (int) ($data['people_count'] ?? 0) > 0) {
+            return;
+        }
+
+        // What the order covers: what it says, else what its option covers, else what the shop set the service to
+        // measure. A service the shop never set up is one garment (its measuring is only a guess, never a count).
+        $option = ! empty($data['option']) ? $service->pricing()->where('label', $data['option'])->first() : null;
+        $saved = is_array($service->measurement_config) ? MeasurementTemplates::normalize($service->measurement_config) : null;
+        $area = $data['measure_area'] ?? ($data['option_covers'] ?? $option?->covers);
+        $part = in_array($area, ServicePricing::COVERS, true) ? $area : match ($saved['profile'] ?? 'none') {
+            'top' => JobOrderItem::PART_TOP,
+            'bottom' => JobOrderItem::PART_BOTTOM,
+            'top_bottom' => JobOrderItem::PART_BOTH,
+            default => JobOrderItem::PART_ONE_PIECE,
+        };
+
+        $source = $data['measurement_source'] ?? null;
+        $standard = trim((string) ($data['standard_size'] ?? ''));
+        $top = $standard;
+        $bottom = null;
+        if ($part === JobOrderItem::PART_BOTH) {
+            // The order screen writes a top and bottom size as "M / L"; one size alone is the top's.
+            $pieces = array_map('trim', explode(' / ', $standard));
+            $top = $pieces[0] ?? '';
+            $bottom = count($pieces) === 2 ? $pieces[1] : null;
+        }
+        $measurement = $job->measurement_id ? Measurement::where('store_id', $store->id)->find($job->measurement_id) : null;
+
+        [$method, $top, $bottom] = match (true) {
+            $source === 'standard' || ($source === null && $standard !== '') => [JobOrderItem::SIZING_STANDARD, $top ?: null, $bottom],
+            $source === 'own' => [JobOrderItem::SIZING_CUSTOM, JobOrder::CUSTOM_SIZE, $part === JobOrderItem::PART_BOTH ? JobOrder::CUSTOM_SIZE : null],
+            $measurement !== null => [JobOrderItem::SIZING_SAVED, null, null],
+            default => [JobOrderItem::SIZING_SHOP, JobOrder::SHOP_SIZED, $part === JobOrderItem::PART_BOTH ? JobOrder::SHOP_SIZED : null],
+        };
+
+        $snapshot = null;
+        if ($measurement) {
+            $snapshot = JobOrderItem::snapshotFromMeasurement($measurement);
+        } elseif ($method === JobOrderItem::SIZING_CUSTOM && is_array($data['individual_measurements'] ?? null)) {
+            $metrics = array_filter($data['individual_measurements'], fn ($v) => $v !== null && trim((string) $v) !== '');
+            $snapshot = ['measurement_id' => null, 'profile_name' => trim((string) ($data['wearer_name'] ?? '')) ?: null, 'version' => 1,
+                'unit' => (string) ($metrics['unit'] ?? 'in'), 'metrics' => $metrics, 'photo_urls' => [], 'notes' => null, 'captured_at' => now()->toIso8601String()];
+        }
+
+        $qty = max(1, (int) $job->quantity);
+        // A set is two pieces (the order's own option snapshot decides, as JobOrder::garmentsPerUnit() does).
+        $soldAs = ($data['option_sold_as'] ?? $option?->sold_as) === 'set' ? 'set' : 'garment';
+        $item = [
+            'recipient_idx' => null,
+            'service_id' => $service->id,
+            'service_pricing_id' => $option?->id,
+            'measurement_id' => $measurement?->id,
+            'garment_part' => $part,
+            'option_label' => $option?->label ?? ($data['option'] ?? null),
+            'sold_as' => $soldAs,
+            'garments_per_unit' => $soldAs === 'set' ? 2 : 1,
+            'cut' => StandardSizeCharts::canonicalCut($data['cut'] ?? null) ?? self::cleanCut($data['cut'] ?? null),
+            'sizing_method' => $method,
+            'standard_size' => $top !== null && $top !== '' ? mb_substr($top, 0, 50) : null,
+            'standard_size_bottom' => $bottom !== null && $bottom !== '' ? mb_substr($bottom, 0, 50) : null,
+            'quantity' => $qty,
+            'garment_count' => $qty * ($soldAs === 'set' ? 2 : 1),
+            'unit_price' => round($unit = (float) ($option?->amount ?? $service->effective_price ?? 0), 2),
+            'line_total' => round($unit * $qty, 2),
+            'measurement_snapshot' => $snapshot,
+            'sleeve_style' => isset($data['sleeve_style']) ? mb_substr((string) $data['sleeve_style'], 0, 40) : null,
+            'sort_order' => 0,
+        ];
+
+        // The marker lives in the line summary (not in the order's own details) and survives every recount.
+        $job->forceFill(['roster_summary' => array_merge((array) ($job->roster_summary ?? []), ['itemized_single' => true])])->saveQuietly();
+        // Keeps what the chart size measured, when it is on the chart (an older off-chart size is kept as it is).
+        $lines = [$item];
+        self::sizeProblem($service, $store, $lines);
+        self::persist($job, $store, $service, ['recipients' => [], 'items' => $lines], true);
+    }
+
+    /** Whether the order's only line was made by itemizeSingleOrder() (a one-person order). */
+    public static function isItemizedSingle(JobOrder $job): bool
+    {
+        return ! empty(($job->roster_summary ?? [])['itemized_single']);
     }
 
     /** Computes pricing breakdown and authoritative total for prepared items. */
@@ -587,11 +705,12 @@ final class JobOrderRosterService
         if (! $soldAs) {
             $soldAs = $part === JobOrderItem::PART_BOTH ? 'set' : 'garment';
         }
+        // A set is two pieces, anything else one (the existing rule, kept as decided 2026-12-02).
         $garmentsPerUnit = $soldAs === 'set' ? 2 : 1;
 
         $qty = max(1, (int) ($raw['quantity'] ?? $raw['qty'] ?? 1));
-        $stdSize = trim((string) ($raw['standard_size'] ?? $raw['size'] ?? $raw['top_size'] ?? ''));
-        $stdBottom = trim((string) ($raw['standard_size_bottom'] ?? $raw['bottom_size'] ?? ''));
+        $stdSize = self::cleanSizeLabel($raw['standard_size'] ?? $raw['size'] ?? $raw['top_size'] ?? '');
+        $stdBottom = self::cleanSizeLabel($raw['standard_size_bottom'] ?? $raw['bottom_size'] ?? '');
 
         $metrics = [];
         if (is_array($raw['metrics'] ?? null)) {
@@ -622,6 +741,16 @@ final class JobOrderRosterService
 
         $unitPrice = $option ? (float) $option->amount : ($service ? (float) $service->effective_price : 0.0);
 
+        // A set measured (or measured at the shop) as a whole says so for both pieces, so the bottom is never left
+        // without a size and counted as "no size yet".
+        if ($part === JobOrderItem::PART_BOTH && $stdBottom === '') {
+            if ($sizingMethod === JobOrderItem::SIZING_CUSTOM && ($stdSize === '' || $stdSize === JobOrder::CUSTOM_SIZE)) {
+                $stdBottom = JobOrder::CUSTOM_SIZE;
+            } elseif ($sizingMethod === JobOrderItem::SIZING_SHOP && ($stdSize === '' || $stdSize === JobOrder::SHOP_SIZED)) {
+                $stdBottom = JobOrder::SHOP_SIZED;
+            }
+        }
+
         return [
             'recipient_idx' => $ctx['recipient_idx'],
             'recipient_name' => $ctx['recipient_name'],
@@ -649,6 +778,86 @@ final class JobOrderRosterService
             'inline_metrics' => $metrics,
             'invalid_pricing' => $invalidPricing,
         ];
+    }
+
+    /** A size as sent, trimmed; the old "To be measured" becomes "Measure at shop" (one word for one meaning). */
+    private static function cleanSizeLabel(mixed $label): string
+    {
+        $val = trim((string) $label);
+
+        return strcasecmp($val, 'To be measured') === 0 ? JobOrder::SHOP_SIZED : $val;
+    }
+
+    /**
+     * The first size that the service's chart doesn't allow for that person's cut, as [field, message], or null. A size
+     * typed in another spelling ("m" for "M") is rewritten to the chart's own spelling on the line. With no chart at
+     * all, the service takes no chart sizes: measurements or "Measure at shop" instead.
+     *
+     * @param  array<int, array<string, mixed>>  $items  prepared lines (still carrying recipient_name)
+     */
+    public static function sizeProblem(?Service $service, Store $store, array &$items): ?array
+    {
+        if (! $service) {
+            return null;
+        }
+        $special = [JobOrder::CUSTOM_SIZE, JobOrder::SHOP_SIZED];
+        $standards = null;
+        foreach ($items as $i => $item) {
+            if (($item['sizing_method'] ?? null) === JobOrderItem::SIZING_SAVED) {
+                continue;
+            }
+            $fields = ($item['garment_part'] ?? null) === JobOrderItem::PART_BOTH
+                ? ['standard_size' => 'top', 'standard_size_bottom' => 'bottom']
+                : ['standard_size' => null];
+            foreach ($fields as $field => $piece) {
+                $label = trim((string) ($item[$field] ?? ''));
+                if ($label === '' || in_array($label, $special, true)) {
+                    continue;
+                }
+                $standards ??= StandardSizeCharts::resolve($store, $service);
+                $who = trim((string) ($item['recipient_name'] ?? ''));
+                $whose = ($who !== '' ? "{$who}'s " : '').($piece ? "{$piece} " : '').'size';
+                if (! $standards['has_shop_chart']) {
+                    return ["items.{$i}.{$field}", ucfirst($whose)." \"{$label}\" can't be used: this service has no size chart yet. Give the measurements, or choose Measure at shop."];
+                }
+                $cut = $item['cut'] ?? null;
+                $allowed = StandardSizeCharts::sizesForCut($standards['standard_size_chart'], $cut);
+                $match = collect($allowed)->first(fn ($s) => strcasecmp($s, $label) === 0);
+                if ($match === null) {
+                    $forCut = StandardSizeCharts::canonicalCut($cut) ?? trim((string) $cut);
+                    $list = $allowed === [] ? 'none' : implode(', ', $allowed);
+
+                    return ["items.{$i}.{$field}", ucfirst($whose)." \"{$label}\" is not on the shop's chart".($forCut !== '' ? " for {$forCut}" : '')." ({$list})."];
+                }
+                $items[$i][$field] = $match;
+                $chartRows[$i][$piece ?? ($item['garment_part'] ?? 'garment')] = self::chartRowFor($standards['standard_size_chart'], $cut, $match);
+            }
+        }
+
+        // What each chart size measured when the order was placed (2026-12-02), so a later chart edit never changes an
+        // order already made. Only on lines sized from the chart; a measured line keeps its own measurements.
+        foreach ($chartRows ?? [] as $i => $pieces) {
+            if (($items[$i]['sizing_method'] ?? null) === JobOrderItem::SIZING_STANDARD && empty($items[$i]['measurement_snapshot'])) {
+                $items[$i]['measurement_snapshot'] = [
+                    'chart_sizes' => ['unit' => $standards['standard_size_chart']['unit'] ?? 'in', 'pieces' => $pieces],
+                    'captured_at' => now()->toIso8601String(),
+                ];
+            }
+        }
+
+        return null;
+    }
+
+    /** The chart row of one size for one cut (its own cut's row, else the Unisex one), as size, cut and values. */
+    private static function chartRowFor(array $chart, ?string $cut, string $size): array
+    {
+        $key = StandardSizeCharts::cutKey((string) $cut);
+        $rows = array_values(array_filter((array) ($chart['rows'] ?? []), fn ($r) => is_array($r) && strcasecmp(trim((string) ($r['size'] ?? '')), $size) === 0));
+        $row = collect($rows)->first(fn ($r) => StandardSizeCharts::cutKey((string) ($r['cut'] ?? 'Unisex')) === $key)
+            ?? collect($rows)->first(fn ($r) => StandardSizeCharts::cutKey((string) ($r['cut'] ?? 'Unisex')) === 'unisex')
+            ?? ($rows[0] ?? []);
+
+        return ['size' => $size, 'cut' => (string) ($row['cut'] ?? ''), 'values' => (array) ($row['values'] ?? [])];
     }
 
     private static function hasNonUnitMetric(array $metrics): bool

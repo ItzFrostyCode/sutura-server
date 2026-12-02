@@ -61,7 +61,8 @@ final class OrderReadiness
     /** Something to verify exists: a saved measurement, a standard size, or a size/measurement for every garment line on a group order. */
     public static function measurementsRecorded(JobOrder $job): bool
     {
-        if ($job->uses_normalized_items && $job->orderItems()->exists()) {
+        // A one-person order's single line (itemized_single) is only for the size counts; it is checked as before.
+        if ($job->uses_normalized_items && ! JobOrderRosterService::isItemizedSingle($job) && $job->orderItems()->exists()) {
             $incomplete = $job->orderItems()
                 ->where(function ($outer) {
                     $outer->where(function ($q) {

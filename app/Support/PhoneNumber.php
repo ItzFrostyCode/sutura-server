@@ -53,9 +53,26 @@ class PhoneNumber
         return preg_match('/^\d{7,15}$/', $digits) ? $digits : null;
     }
 
-    /** "+63 917 *** 4567" — enough to recognise, not enough to copy. */
+    /**
+     * The number the way people write it in the Philippines: "+639171234567" → "09171234567". Stored numbers stay
+     * +63 (SMS and duplicate checks rely on one form); anything shown to a person uses this. Other numbers are kept.
+     */
+    public static function local(?string $value): ?string
+    {
+        $normalized = self::normalize($value);
+        if ($normalized !== null && preg_match('/^\+63(9\d{9})$/', $normalized, $m)) {
+            return '0'.$m[1];
+        }
+
+        // A number we can't read (a landline typed with its area code) is shown as it was typed.
+        return $normalized ?? (trim((string) $value) ?: null);
+    }
+
+    /** "0917 *** 4567" — enough to recognise, not enough to copy. */
     public static function mask(?string $normalized): string
     {
-        return $normalized ? substr($normalized, 0, 3).' '.substr($normalized, 3, 3).' *** '.substr($normalized, -4) : '—';
+        $local = self::local($normalized);
+
+        return $local ? substr($local, 0, 4).' *** '.substr($local, -4) : '—';
     }
 }

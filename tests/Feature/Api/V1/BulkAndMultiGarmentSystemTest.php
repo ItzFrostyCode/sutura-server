@@ -330,9 +330,75 @@ class BulkAndMultiGarmentSystemTest extends TestCase
         $errCsv = $this->actingAs($this->customer)->get("/api/v1/public/stores/{$this->store->slug}/roster-imports/{$importId}/errors");
         $errCsv->assertOk();
         $body = $errCsv->getContent();
-        $this->assertStringContainsString('Duplicate recipient', $body);
-        $this->assertStringContainsString('Invalid standard size', $body);
-        $this->assertStringContainsString('Missing required TOP measurements: chest', $body);
+        $this->assertStringContainsString('is already on row 2 for the top', $body);
+        $this->assertStringContainsString('XXXL', $body);
+        $this->assertStringContainsString('is not on the shop\'s chart', $body);
+        $this->assertStringContainsString('Missing measurements for the top: Chest', $body);
+    }
+
+    public function test_template_columns_follow_what_is_ordered_and_only_ask_required_measurements(): void
+    {
+        $labels = fn ($res) => array_column($res->json('data.columns'), 'label');
+
+        // No option chosen yet: each person says what they get, and the file has top and bottom columns.
+        $mixed = $this->getJson("/api/v1/public/services/{$this->service->id}/roster-template?format=json")->assertOk();
+        $this->assertContains('Garment Selection', $labels($mixed));
+        $this->assertContains('Chest (in)', $labels($mixed));
+        $this->assertContains('Waist (in)', $labels($mixed));
+        $this->assertContains('Bottom Size', $labels($mixed));
+        // Optional measurements are not columns when the shop marked some as required.
+        $this->assertNotContains('Shoulder Width (in)', $labels($mixed));
+        $this->assertNotContains('Pants Length (in)', $labels($mixed));
+
+        // Top only for everyone: no garment column, no bottom size, no waist.
+        $top = $this->getJson("/api/v1/public/services/{$this->service->id}/roster-template?format=json&pricing_id={$this->topOption->id}")->assertOk();
+        $this->assertNotContains('Garment Selection', $labels($top));
+        $this->assertNotContains('Bottom Size', $labels($top));
+        $this->assertNotContains('Waist (in)', $labels($top));
+        $this->assertContains('Chest (in)', $labels($top));
+
+        // Bottom only: no chest.
+        $bottom = $this->getJson("/api/v1/public/services/{$this->service->id}/roster-template?format=json&pricing_id={$this->bottomOption->id}")->assertOk();
+        $this->assertNotContains('Chest (in)', $labels($bottom));
+        $this->assertContains('Waist (in)', $labels($bottom));
+    }
+
+    public function test_barong_import_never_asks_for_or_keeps_pants_measurements(): void
+    {
+        $barong = Service::create([
+            'store_id' => $this->store->id,
+            'name' => 'Barong Tagalog',
+            'base_price' => 2500,
+            'status' => Service::STATUS_PUBLISHED,
+            'service_types' => [Service::TYPE_CUSTOM_TAILORING],
+            'capabilities' => ['bulk_orders'],
+            'min_order_qty' => 1,
+            'measurement_config' => [
+                'profile' => 'top',
+                'fields' => ['chest' => 'required', 'shoulders' => 'required', 'top_length' => 'required', 'sleeve' => 'required', 'neck' => 'optional'],
+                'sizing' => ['custom'],
+                'sleeve_styles' => [],
+            ],
+        ]);
+
+        $template = $this->getJson("/api/v1/public/services/{$barong->id}/roster-template?format=json")->assertOk();
+        $labels = array_column($template->json('data.columns'), 'label');
+        $this->assertSame(['Chest (in)', 'Shoulder Width (in)', 'Top Length (in)', 'Sleeve Length (in)'], array_values(array_filter($labels, fn ($l) => str_ends_with($l, '(in)'))));
+        $this->assertNotContains('Size', $labels, 'No size chart, so no size column');
+        $this->assertNotContains('Garment Selection', $labels);
+
+        $import = RosterImportService::stageImport($this->store, $barong, $this->customer, [
+            // Sizing way left blank: typed measurements mean "Measurements". The pants length is not part of a barong.
+            ['Recipient Name *' => 'Jose', 'Cut *' => "Men's", 'Chest (in) *' => '40', 'Shoulder Width (in)' => '17', 'Top Length (in)' => '29', 'Sleeve Length (in)' => '24', 'Pants Length (in)' => '41'],
+            ['Recipient Name' => 'Pedro', 'Cut' => "Men's", 'Chest (in)' => '42'],
+        ], 'barong.csv', 'csv');
+
+        $this->assertSame(1, $import->valid_rows);
+        $this->assertSame(1, $import->error_rows);
+        $metrics = $import->staged_rows[0]['items'][0]['metrics'];
+        $this->assertSame('40', $metrics['chest']);
+        $this->assertArrayNotHasKey('pants_length', $metrics);
+        $this->assertStringContainsString('Missing measurements for the top: Shoulder Width, Top Length, Sleeve Length', $import->errors_summary[0]['message']);
     }
 
     public function test_bulk_order_handles_1500_garments_with_pagination_search_export_and_batch_split(): void
@@ -423,10 +489,12 @@ class BulkAndMultiGarmentSystemTest extends TestCase
 
     public function test_shop_owner_can_manage_standard_size_chart_and_visual_size_guide(): void
     {
-        // Public defaults available immediately even before customization
+        // Before the shop sets a chart: no made-up sizes are offered, only the starting template for the editor.
         $pubBefore = $this->getJson("/api/v1/public/stores/{$this->store->slug}/sizing-standards")
             ->assertOk();
-        $this->assertContains('XXL', $pubBefore->json('data.available_sizes'));
+        $this->assertFalse($pubBefore->json('data.has_shop_chart'));
+        $this->assertSame([], $pubBefore->json('data.available_sizes'));
+        $this->assertNotEmpty($pubBefore->json('data.standard_size_chart.rows'));
         $this->assertNotEmpty($pubBefore->json('data.size_guide.steps'));
 
         // Plain staff cannot modify shop sizing standards

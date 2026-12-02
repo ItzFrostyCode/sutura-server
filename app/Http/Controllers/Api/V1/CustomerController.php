@@ -562,7 +562,7 @@ class CustomerController extends Controller
     {
         return function (string $attribute, mixed $value, \Closure $fail) {
             if (PhoneNumber::normalize((string) $value) === null) {
-                $fail('Enter a valid contact number, for example 0917 123 4567 or +639171234567.');
+                $fail('Enter a valid contact number, for example 0917 123 4567.');
             }
         };
     }

@@ -12,6 +12,7 @@ use App\Models\Service;
 use App\Models\Store;
 use App\Support\JobOrderRosterService;
 use App\Support\RosterImportService;
+use App\Support\SizeSummary;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -136,6 +137,7 @@ class JobOrderRosterController extends Controller
         });
 
         $summary = JobOrderRosterService::recomputeOrderSummary($jobOrder);
+        $this->dropJsonTeamList($jobOrder);
 
         return response()->json([
             'success' => true,
@@ -249,6 +251,7 @@ class JobOrderRosterController extends Controller
         });
 
         $summary = JobOrderRosterService::recomputeOrderSummary($jobOrder);
+        $this->dropJsonTeamList($jobOrder);
 
         return response()->json([
             'success' => true,
@@ -270,6 +273,7 @@ class JobOrderRosterController extends Controller
 
         $recipient->delete();
         $summary = JobOrderRosterService::recomputeOrderSummary($jobOrder);
+        $this->dropJsonTeamList($jobOrder);
 
         return response()->json(['success' => true, 'summary' => $summary]);
     }
@@ -277,12 +281,14 @@ class JobOrderRosterController extends Controller
     /** Dynamic roster spreadsheet template schema (JSON or downloadable CSV). */
     public function template(Request $request, Service $service): Response
     {
-        $def = RosterImportService::templateDefinition($service, $service->store);
+        // pricing_id = the option the customer chose for everyone; the file then only asks for that option's measurements.
+        $pricingId = $request->integer('pricing_id') ?: null;
+        $def = RosterImportService::templateDefinition($service, $service->store, $pricingId);
         if ($request->query('format') === 'json') {
             return response()->json(['success' => true, 'data' => $def]);
         }
 
-        $csv = RosterImportService::templateCsv($service, $service->store);
+        $csv = RosterImportService::templateCsv($service, $service->store, $pricingId);
         $slug = preg_replace('/[^a-z0-9]+/i', '-', strtolower($service->name));
 
         return response($csv, 200, [
@@ -454,6 +460,101 @@ class JobOrderRosterController extends Controller
         ]);
     }
 
+    /**
+     * The Sizes page (owner, branch manager, staff): how many of each size the shop's orders in one status group need,
+     * counted from the order lines only. category = accepted (default) | not_started | in_production | finishing |
+     * pending | on_hold | fitting | adjustment | pickup. Repairs, deleted, completed, cancelled and rejected orders are
+     * never counted. Orders saved without lines are listed apart, never guessed. With component/kind (and cut/size) it
+     * also lists the orders behind one number, so the shop can open each person's measurements. No money is returned.
+     */
+    public function storeSizes(Request $request, Store $store): JsonResponse
+    {
+        $category = (string) $request->query('category', 'accepted');
+        $statuses = SizeSummary::statusesFor($category);
+        if ($statuses === []) {
+            return response()->json(['success' => false, 'message' => 'Choose one of the status groups.'], 422);
+        }
+        $user = $request->user();
+        $branchId = $request->filled('branch_id') ? (int) $request->query('branch_id') : null;
+        $serviceId = $request->filled('service_id') ? (int) $request->query('service_id') : null;
+        $base = fn () => JobOrder::query()
+            ->where('store_id', $store->id)
+            ->where(fn ($q) => $q->whereNull('garment_category')->orWhere('garment_category', '<>', 'repair'))
+            ->visibleToShopUser($user, $branchId)
+            ->when($serviceId, fn ($q) => $q->where('service_id', $serviceId));
+
+        $inGroup = $base()->whereIn('status', $statuses);
+        $itemizedIds = (clone $inGroup)->where('uses_normalized_items', true)->select('id');
+        $sizes = SizeSummary::forOrders($itemizedIds, $store);
+
+        $notItemized = (clone $inGroup)->where(fn ($q) => $q->where('uses_normalized_items', false)->orWhereNull('uses_normalized_items'));
+        $notItemizedCount = (clone $notItemized)->count();
+        $notItemizedOrders = $notItemized->with('customer:id,name')->latest('id')->limit(20)
+            ->get(['id', 'order_number', 'status', 'quantity', 'customer_id', 'service_id'])
+            ->map(fn ($o) => ['id' => $o->id, 'order_number' => $o->order_number, 'status' => $o->status, 'quantity' => (int) $o->quantity, 'customer' => $o->customer?->name])
+            ->values();
+
+        // Each status group's own card: orders and physical pieces, never added into another group's total.
+        $allStatuses = array_merge(...array_values(SizeSummary::CATEGORIES));
+        $orderCounts = $base()->whereIn('status', $allStatuses)->selectRaw('status, COUNT(*) as n')->groupBy('status')->pluck('n', 'status');
+        $pieceCounts = DB::table('job_order_items as i')
+            ->join('job_orders as o', 'o.id', '=', 'i.job_order_id')
+            ->whereIn('i.job_order_id', $base()->whereIn('status', $allStatuses)->where('uses_normalized_items', true)->select('id'))
+            ->selectRaw('o.status as status, SUM('.SizeSummary::piecesSql('i').') as pieces')
+            ->groupBy('o.status')
+            ->pluck('pieces', 'status');
+        $cards = [];
+        foreach (SizeSummary::CATEGORIES as $key => $list) {
+            $cards[] = [
+                'key' => $key,
+                'statuses' => $list,
+                'accepted' => in_array($key, SizeSummary::ACCEPTED, true),
+                'orders' => (int) collect($list)->sum(fn ($s) => (int) ($orderCounts[$s] ?? 0)),
+                'pieces' => (int) collect($list)->sum(fn ($s) => (int) ($pieceCounts[$s] ?? 0)),
+            ];
+        }
+
+        // The orders behind one number (e.g. Top · Men's · measured): open each to see the people and measurements.
+        $behind = null;
+        $component = trim((string) $request->query('component', ''));
+        $kind = trim((string) $request->query('kind', ''));
+        if ($component !== '' || $kind !== '') {
+            $cut = $request->has('cut') ? (string) $request->query('cut') : null;
+            $size = $request->filled('size') ? (string) $request->query('size') : null;
+            $items = JobOrderItem::query()->whereIn('job_order_id', (clone $itemizedIds));
+            SizeSummary::filterItems($items, $component ?: null, $kind ?: null, $cut, $size);
+            $perOrder = $items->selectRaw('job_order_id, SUM(quantity) as pieces')->groupBy('job_order_id')->limit(200)->pluck('pieces', 'job_order_id');
+            $behind = JobOrder::whereIn('id', $perOrder->keys())->with('customer:id,name')
+                ->get(['id', 'order_number', 'status', 'customer_id'])
+                ->map(fn ($o) => ['id' => $o->id, 'order_number' => $o->order_number, 'status' => $o->status, 'customer' => $o->customer?->name, 'pieces' => (int) ($perOrder[$o->id] ?? 0)])
+                ->sortByDesc('pieces')->values();
+        }
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'category' => $category,
+                'statuses' => $statuses,
+                'sizes' => $sizes,
+                'cards' => $cards,
+                'not_itemized' => ['count' => $notItemizedCount, 'orders' => $notItemizedOrders],
+                'orders_behind' => $behind,
+            ],
+        ]);
+    }
+
+    /**
+     * After the people are edited here, the order's lines are the only up-to-date list: an older JSON copy of the team
+     * list (kept for screens that edit through it) is removed so nothing reads a stale one.
+     */
+    private function dropJsonTeamList(JobOrder $jobOrder): void
+    {
+        $data = (array) ($jobOrder->fresh()?->custom_order_data ?? []);
+        if (! empty($data['team_roster']) || ! empty($data['size_breakdown_bottom'])) {
+            $jobOrder->forceFill(['custom_order_data' => array_merge($data, ['team_roster' => null, 'size_breakdown_bottom' => null])])->saveQuietly();
+        }
+    }
+
     private function paginatedResponse(Request $request, JobOrder $jobOrder, bool $revealMoney): JsonResponse
     {
         $perPage = min(100, max(5, (int) $request->query('per_page', 25)));
@@ -462,6 +563,10 @@ class JobOrderRosterController extends Controller
         $cut = trim((string) $request->query('cut', ''));
         $part = trim((string) $request->query('part', ''));
         $sizingMethod = trim((string) $request->query('sizing_method', ''));
+        // The size summary's own filters (one piece of a set at a time): component = top | bottom | one_piece | other,
+        // kind = standard | measured | typed | saved | shop | missing, cut "none" = no cut given.
+        $component = trim((string) $request->query('component', ''));
+        $kind = trim((string) $request->query('kind', ''));
 
         // Fast fallback for legacy un-normalized jobs
         if (! $jobOrder->uses_normalized_items) {
@@ -541,13 +646,27 @@ class JobOrderRosterController extends Controller
             $needle = '%'.mb_strtolower($search).'%';
             $recipientsQuery->whereRaw('LOWER(name) LIKE ?', [$needle]);
         }
-        if ($cut !== '') {
+        $pieceFilter = $component !== '' || $kind !== '';
+        if ($pieceFilter) {
+            $recipientsQuery->whereHas('items', fn ($iq) => SizeSummary::filterItems(
+                $iq,
+                $component !== '' ? $component : null,
+                $kind !== '' ? $kind : null,
+                $cut !== '' ? $cut : null,
+                $size !== '' ? $size : null,
+            ));
+        }
+        if ($pieceFilter) {
+            // Cut and size were applied to the same piece above.
+        } elseif ($cut !== '') {
             $recipientsQuery->where(function ($q) use ($cut) {
                 $q->where('cut', $cut)->orWhereHas('items', fn ($iq) => $iq->where('cut', $cut));
             });
         }
-        if ($size !== '' || $part !== '' || $sizingMethod !== '') {
-            $recipientsQuery->whereHas('items', function ($iq) use ($size, $part, $sizingMethod) {
+        $plainSize = $pieceFilter ? '' : $size;
+        if ($plainSize !== '' || $part !== '' || $sizingMethod !== '') {
+            $recipientsQuery->whereHas('items', function ($iq) use ($plainSize, $part, $sizingMethod) {
+                $size = $plainSize;
                 if ($size !== '') {
                     $iq->where(fn ($s) => $s->where('standard_size', $size)->orWhere('standard_size_bottom', $size));
                 }
@@ -569,7 +688,10 @@ class JobOrderRosterController extends Controller
             if (! $revealMoney) {
                 $q->select(['id', 'job_order_id', 'recipient_id', 'service_id', 'service_pricing_id', 'measurement_id', 'garment_part', 'option_label', 'sold_as', 'garments_per_unit', 'cut', 'sizing_method', 'standard_size', 'standard_size_bottom', 'quantity', 'garment_count', 'measurement_snapshot', 'sleeve_style', 'notes', 'completed_qty', 'sort_order']);
             }
-            $standaloneItems = $q->orderBy('sort_order')->orderBy('id')->get();
+            if ($pieceFilter) {
+                SizeSummary::filterItems($q, $component ?: null, $kind ?: null, $cut ?: null, $size ?: null);
+            }
+            $standaloneItems = $q->orderBy('sort_order')->orderBy('id')->limit(500)->get();
         }
 
         return response()->json([
@@ -582,7 +704,10 @@ class JobOrderRosterController extends Controller
                 'total' => $paginator->total(),
                 'last_page' => $paginator->lastPage(),
             ],
-            'summary' => $jobOrder->roster_summary ?: JobOrderRosterService::recomputeOrderSummary($jobOrder),
+            // Summaries saved before the per-part size counts existed are worked out again from the order's lines.
+            'summary' => (($jobOrder->roster_summary['version'] ?? 0) >= SizeSummary::VERSION)
+                ? $jobOrder->roster_summary
+                : JobOrderRosterService::recomputeOrderSummary($jobOrder),
         ]);
     }
 }

@@ -46,6 +46,8 @@ class OrderCriticalFixesTest extends TestCase
         $this->store = Store::create([
             'owner_id' => $owner->id, 'name' => 'Fix Store', 'slug' => 'fix-store',
             'address' => '1 Test St', 'city' => 'Davao', 'province' => 'Davao del Sur', 'status' => 'approved',
+            // The shop's own size chart (since 2026-12-02 sizes are only taken from a chart the shop set).
+            'standard_size_chart' => ['unit' => 'in', 'rows' => array_map(fn ($s) => ['size' => $s, 'cut' => 'Unisex', 'values' => []], ['XS', 'S', 'M', 'L', 'XL', 'XXL'])],
         ]);
         StoreBranch::create([
             'store_id' => $this->store->id, 'name' => 'Main', 'slug' => 'fix-main', 'address' => '1 Test St', 'city' => 'Davao City',

@@ -20,55 +20,91 @@ final class RosterImportService
 {
     public const MAX_IMPORT_ROWS = 2500;
 
-    /** Dynamic CSV/XLSX template schema tailored to the service's measurement config, pricing options & sizes. */
-    public static function templateDefinition(Service $service, ?Store $store = null): array
+    /** How each sizing way is written in the file. Older words ("Standard Size", "Custom Fit") still read fine. */
+    public const METHOD_STANDARD = 'Standard size';
+
+    public const METHOD_MEASURE = 'Measurements';
+
+    public const METHOD_SHOP = 'Measure at shop';
+
+    /**
+     * The template for one service (2026-12-02). Its columns follow what is being ordered: a barong (a top) only asks for
+     * top measurements, pants only for bottom ones, a set for both. Only the measurements the shop marked required are
+     * columns (the optional ones when the shop marked none required), so a 1,000-row file stays narrow. When the customer
+     * already chose the option for everyone ($pricingId), there is no "Garment" column and only that option's parts show.
+     */
+    public static function templateDefinition(Service $service, ?Store $store = null, ?int $pricingId = null): array
     {
         $store ??= $service->store;
+        $service->loadMissing('pricing');
         $standards = StandardSizeCharts::resolve($store, $service);
         $config = MeasurementTemplates::forService($service);
         $unit = $standards['standard_size_chart']['unit'] ?? ($store?->default_measurement_unit ?: 'in');
-        $pricings = $service->pricing()->get();
+        $pricings = $service->pricing;
+        $chosen = $pricingId ? $pricings->firstWhere('id', $pricingId) : null;
+        $ways = self::sizingWays($config, $standards['available_sizes']);
 
-        $topKeysList = MeasurementTemplates::keysFor('top');
-        $bottomKeysList = MeasurementTemplates::keysFor('bottom');
-        $topKeys = array_values(array_intersect($topKeysList, array_keys($config['fields'] ?? [])));
-        $bottomKeys = array_values(array_intersect($bottomKeysList, array_keys($config['fields'] ?? [])));
-        $otherKeys = array_values(array_diff(array_keys($config['fields'] ?? []), $topKeys, $bottomKeys));
+        $parts = $chosen
+            ? [self::partOf($chosen, $config)]
+            : ($pricings->isNotEmpty()
+                ? $pricings->map(fn ($p) => self::partOf($p, $config))->unique()->values()->all()
+                : [self::partOf(null, $config)]);
+        $hasBoth = in_array('both', $parts, true) || (in_array('top', $parts, true) && in_array('bottom', $parts, true));
 
-        if ($config['profile'] !== 'none' && $topKeys === [] && $bottomKeys === [] && $otherKeys === []) {
-            $topKeys = ['chest', 'shoulders', 'top_length'];
-            $bottomKeys = ['waist', 'hips', 'pants_length'];
+        $columns = [['key' => 'name', 'label' => 'Recipient Name', 'required' => true]];
+
+        if (! $chosen && $pricings->count() > 1) {
+            $columns[] = ['key' => 'option', 'label' => 'Garment Selection', 'required' => true, 'options' => $pricings->pluck('label')->values()->all()];
         }
 
-        $columns = [
-            ['key' => 'name', 'label' => 'Recipient Name', 'required' => true],
-            ['key' => 'option', 'label' => 'Garment Selection', 'required' => false, 'options' => $pricings->pluck('label')->values()->all()],
-            ['key' => 'quantity', 'label' => 'Quantity', 'required' => true],
-            ['key' => 'cut', 'label' => 'Cut', 'required' => true, 'options' => $standards['cuts']],
-            ['key' => 'sizing_method', 'label' => 'Sizing Method', 'required' => true, 'options' => ['Standard Size', 'Custom Fit', 'Measure at shop']],
-            ['key' => 'size', 'label' => 'Top / Primary Size', 'required' => false, 'options' => $standards['available_sizes']],
-        ];
+        $columns[] = ['key' => 'quantity', 'label' => 'Quantity', 'required' => false];
+        $columns[] = ['key' => 'cut', 'label' => 'Cut', 'required' => true, 'options' => $standards['cuts']];
 
-        $hasBottomOption = $pricings->contains(fn ($p) => in_array($p->covers, ['bottom', 'both'], true))
-            || in_array($config['profile'] ?? '', ['bottom', 'top_bottom'], true);
-        if ($hasBottomOption) {
-            $columns[] = ['key' => 'bottom_size', 'label' => 'Bottom Size', 'required' => false, 'options' => $standards['available_sizes']];
+        $methodOptions = array_values(array_filter([
+            $ways['standard'] ? self::METHOD_STANDARD : null,
+            $ways['measure'] ? self::METHOD_MEASURE : null,
+            self::METHOD_SHOP,
+        ]));
+        $columns[] = ['key' => 'sizing_method', 'label' => 'Sizing Method', 'required' => false, 'options' => $methodOptions];
+
+        if ($ways['standard']) {
+            $columns[] = ['key' => 'size', 'label' => $hasBoth ? 'Top Size' : 'Size', 'required' => false, 'options' => $standards['available_sizes']];
+            if ($hasBoth) {
+                $columns[] = ['key' => 'bottom_size', 'label' => 'Bottom Size', 'required' => false, 'options' => $standards['available_sizes']];
+            }
         }
 
-        $fieldLabels = self::fieldLabelsMap();
-
-        foreach (array_merge($topKeys, $bottomKeys, $otherKeys) as $mKey) {
-            $label = $fieldLabels[$mKey] ?? ucwords(str_replace('_', ' ', $mKey));
-            $rule = $config['fields'][$mKey] ?? 'optional';
-            $columns[] = [
-                'key' => "metric:{$mKey}",
-                'metric_key' => $mKey,
-                'label' => "{$label} ({$unit})",
-                'part' => in_array($mKey, $topKeysList, true) && ! in_array($mKey, $bottomKeysList, true)
-                    ? 'top'
-                    : (in_array($mKey, $bottomKeysList, true) && ! in_array($mKey, $topKeysList, true) ? 'bottom' : 'other'),
-                'required' => $rule === 'required',
-            ];
+        if ($ways['measure']) {
+            $fieldLabels = self::fieldLabelsMap();
+            $metricParts = [];
+            foreach ($parts as $part) {
+                foreach (self::columnKeysForPart($config, $part) as $mKey) {
+                    $metricParts[$mKey][] = $part;
+                }
+            }
+            // Each key once even when two parts use it: the top's columns first, then the bottom's, each in library order.
+            $metricColumns = [];
+            foreach (MeasurementTemplates::keysFor('top_bottom') as $mKey) {
+                if (! isset($metricParts[$mKey])) {
+                    continue;
+                }
+                $label = $fieldLabels[$mKey] ?? ucwords(str_replace('_', ' ', $mKey));
+                $metricColumns[] = [
+                    'key' => "metric:{$mKey}",
+                    'metric_key' => $mKey,
+                    'label' => "{$label} ({$unit})",
+                    'part' => self::columnPart($config, $mKey, array_unique($metricParts[$mKey])),
+                    'required' => ($config['fields'][$mKey] ?? null) === 'required',
+                ];
+            }
+            $partRank = ['top' => 0, 'other' => 1, 'bottom' => 2];
+            foreach ([0, 1, 2] as $rank) {
+                foreach ($metricColumns as $col) {
+                    if (($partRank[$col['part']] ?? 1) === $rank) {
+                        $columns[] = $col;
+                    }
+                }
+            }
         }
 
         foreach ((array) ($service->roster_fields ?? []) as $rf) {
@@ -88,26 +124,27 @@ final class RosterImportService
             'unit' => $unit,
             'minimum_order_quantity' => max(0, (int) ($service->min_order_qty ?? 0)),
             'available_sizes' => $standards['available_sizes'],
+            // A cut's own sizes (the import checks each row against its cut's list).
+            'sizes_by_cut' => $standards['sizes_by_cut'] ?? [],
             'cuts' => $standards['cuts'],
             'pricing_options' => $pricings->map(fn ($p) => ['id' => $p->id, 'label' => $p->label, 'covers' => $p->covers, 'sold_as' => $p->sold_as, 'amount' => (float) $p->amount])->values()->all(),
+            'chosen_option' => $chosen?->label,
+            'parts' => $parts,
+            'max_rows' => self::MAX_IMPORT_ROWS,
+            'max_value' => MeasurementTemplates::maxFor($unit),
             'columns' => $columns,
-            'sample_rows' => self::buildSampleRows($columns, $pricings->first(), $hasBottomOption),
+            'sample_rows' => self::buildSampleRows($columns, $chosen ?? $pricings->first(), $standards['available_sizes']),
         ];
     }
 
     /** Generates clean CSV template text ready for immediate download. */
-    public static function templateCsv(Service $service, ?Store $store = null): string
+    public static function templateCsv(Service $service, ?Store $store = null, ?int $pricingId = null): string
     {
-        $def = self::templateDefinition($service, $store);
+        // Headers only: example rows left in a CSV would be ordered as real people. The Excel file shows them on its
+        // own help sheet instead.
+        $def = self::templateDefinition($service, $store, $pricingId);
         $handle = fopen('php://temp', 'r+');
         fputcsv($handle, array_column($def['columns'], 'label'));
-        foreach ($def['sample_rows'] as $row) {
-            $ordered = [];
-            foreach ($def['columns'] as $col) {
-                $ordered[] = $row[$col['key']] ?? '';
-            }
-            fputcsv($handle, $ordered);
-        }
         rewind($handle);
         $csv = stream_get_contents($handle);
         fclose($handle);
@@ -138,17 +175,19 @@ final class RosterImportService
         array $columnMapping = [],
     ): OrderRosterImport {
         $rows = array_slice($rawRows, 0, self::MAX_IMPORT_ROWS);
+        $service->loadMissing('pricing');
         $standards = StandardSizeCharts::resolve($store, $service);
-        $allowedSizesMap = [];
-        foreach ($standards['available_sizes'] as $s) {
-            $allowedSizesMap[mb_strtolower(trim($s))] = $s;
-        }
         $config = MeasurementTemplates::forService($service);
+        $ways = self::sizingWays($config, $standards['available_sizes']);
+        $sizeList = implode(', ', $standards['available_sizes']);
+        $fieldLabels = self::fieldLabelsMap();
         $unit = $standards['standard_size_chart']['unit'] ?? ($store->default_measurement_unit ?: 'in');
         $maxVal = MeasurementTemplates::maxFor($unit);
-        $pricings = $service->pricing()->get();
-        $defaultOption = $defaultPricingId ? $pricings->firstWhere('id', $defaultPricingId) : $pricings->first();
-        $hasSeparatePartOptions = $pricings->whereIn('covers', ServicePricing::COVERS)->count() > 1;
+        $pricings = $service->pricing;
+        $chosenOption = $defaultPricingId ? $pricings->firstWhere('id', $defaultPricingId) : null;
+        // With two or more options and none chosen for everyone, each row has to say what that person gets.
+        $optionPerRow = ! $chosenOption && $pricings->count() > 1;
+        $defaultOption = $chosenOption ?? ($optionPerRow ? null : $pricings->first());
 
         $fieldMap = self::buildColumnAliasMap($service);
         foreach ($columnMapping as $source => $target) {
@@ -181,15 +220,15 @@ final class RosterImportService
 
             $rowErrors = [];
             if ($name === '') {
-                $rowErrors[] = ['field' => 'name', 'message' => 'Recipient name is required.'];
+                $rowErrors[] = ['field' => 'name', 'message' => 'Type the name of the person who will wear it.'];
             }
             // The cut is required: the shop cuts a different pattern for each. "mens", "Ladies" and the like are read as
             // the shop's own words; anything else is an error, never guessed.
-            $knownCut = collect(StandardSizeCharts::CUTS)->first(fn ($c) => self::cutKey($c) === self::cutKey($cut));
+            $knownCut = StandardSizeCharts::canonicalCut($cut);
             if ($cut === '') {
-                $rowErrors[] = ['field' => 'cut', 'message' => 'Cut is required ('.implode(', ', StandardSizeCharts::CUTS).').'];
+                $rowErrors[] = ['field' => 'cut', 'message' => 'Cut is missing. Use '.implode(', ', StandardSizeCharts::CUTS).'.'];
             } elseif (! $knownCut) {
-                $rowErrors[] = ['field' => 'cut', 'message' => "Unknown cut \"{$cut}\" (allowed: ".implode(', ', StandardSizeCharts::CUTS).').'];
+                $rowErrors[] = ['field' => 'cut', 'message' => "Cut \"{$cut}\" is not one we know. Use ".implode(', ', StandardSizeCharts::CUTS).'.'];
             } else {
                 $cut = $knownCut;
             }
@@ -210,108 +249,145 @@ final class RosterImportService
                     $option = $pricings->firstWhere('covers', 'both') ?? $defaultOption;
                     $row['garment_part'] = 'both';
                 } else {
-                    $rowErrors[] = ['field' => 'option', 'message' => "Unknown garment option \"{$optionStr}\"."];
+                    $rowErrors[] = ['field' => 'option', 'message' => "\"{$optionStr}\" is not one of this service's options (".$pricings->pluck('label')->implode(', ').').'];
                 }
+            } elseif ($optionPerRow) {
+                $rowErrors[] = ['field' => 'option', 'message' => 'Say what this person gets ('.$pricings->pluck('label')->implode(', ').').'];
             }
 
-            $part = $row['garment_part'] ?? ($option?->covers ?: match ($config['profile'] ?? 'one_piece') {
-                'top' => 'top',
-                'bottom' => 'bottom',
-                'top_bottom' => 'both',
-                default => 'one_piece',
-            });
+            $part = $row['garment_part'] ?? self::partOf($option, $config);
             $soldAs = $option?->sold_as ?: ($part === 'both' ? 'set' : 'garment');
             $garmentsPerUnit = $soldAs === 'set' ? 2 : 1;
+            $partWord = self::partWord($part);
 
-            if ($hasSeparatePartOptions && $optionStr === '' && $defaultOption === null) {
-                $rowErrors[] = ['field' => 'option', 'message' => 'Choose Top, Bottom, or Set for this recipient.'];
-            }
-
-            // Duplicate check: same recipient + same garment part within this upload
+            // The same person twice for the same part is almost always a copy-paste slip.
             if ($name !== '') {
                 $dupKey = mb_strtolower($name).'|'.$part;
                 if (isset($seenKeys[$dupKey])) {
-                    $rowErrors[] = ['field' => 'name', 'message' => "Duplicate recipient \"{$name}\" for {$part} (first seen on row {$seenKeys[$dupKey]}). Combine into Quantity or give another recipient name."];
+                    $rowErrors[] = ['field' => 'name', 'message' => "{$name} is already on row {$seenKeys[$dupKey]} for the {$partWord}. Add to the quantity there, or use a different name."];
                 } else {
                     $seenKeys[$dupKey] = $rowNumber;
                 }
             }
 
-            // Quantity
-            if (! is_numeric($qtyRaw) || (int) $qtyRaw < 1 || (float) $qtyRaw != (int) $qtyRaw) {
-                $rowErrors[] = ['field' => 'quantity', 'message' => "Quantity must be a whole number of 1 or more (got \"{$qtyRaw}\")."];
+            // A blank quantity means one.
+            $qtyText = trim((string) $qtyRaw);
+            if ($qtyText === '') {
+                $qty = 1;
+            } elseif (! is_numeric($qtyText) || (int) $qtyText < 1 || (float) $qtyText != (int) $qtyText) {
+                $rowErrors[] = ['field' => 'quantity', 'message' => "Quantity must be a whole number, 1 or more (got \"{$qtyText}\")."];
                 $qty = 1;
             } else {
-                $qty = (int) $qtyRaw;
+                $qty = (int) $qtyText;
             }
 
-            // Sizing method resolution
-            $hasAnyMetric = count(array_filter($metrics, fn ($v) => trim((string) $v) !== '')) > 0;
-            $method = match (true) {
-                str_contains($methodRaw, 'custom') || mb_strtolower($sizeRaw) === 'custom fit' => JobOrderItem::SIZING_CUSTOM,
-                str_contains($methodRaw, 'shop') || mb_strtolower($sizeRaw) === 'measure at shop' => JobOrderItem::SIZING_SHOP,
-                str_contains($methodRaw, 'standard') || $methodRaw === '' && $sizeRaw !== '' => JobOrderItem::SIZING_STANDARD,
-                $methodRaw === '' && $hasAnyMetric => JobOrderItem::SIZING_CUSTOM,
-                default => JobOrderItem::SIZING_STANDARD,
+            // The shop's own columns (Section, Department…) it marked as required.
+            foreach ((array) ($service->roster_fields ?? []) as $rf) {
+                if (is_array($rf) && ! empty($rf['id']) && ! empty($rf['required']) && trim((string) ($row['extra'][$rf['id']] ?? '')) === '') {
+                    $rowErrors[] = ['field' => "extra.{$rf['id']}", 'message' => ($rf['label'] ?? $rf['id']).' is required.'];
+                }
+            }
+
+            // Only the measurements of what this person gets are kept: pants numbers typed on a barong row are dropped.
+            $partKeys = self::keptKeysForPart($config, $part);
+            $metrics = array_filter(
+                array_intersect_key($metrics, array_flip($partKeys)),
+                fn ($v) => trim((string) $v) !== '',
+            );
+            $hasAnyMetric = $metrics !== [];
+
+            // How each piece is sized (2026-12-02). A set's top and bottom are sized on their own (a chart top and a
+            // measured bottom is fine), and one piece's size never stands in for the other's. A size column that says
+            // "M", "Custom Fit" or "Measure at shop" decides; a blank one follows the Sizing Method column, else what
+            // was filled in.
+            $rowMethod = match (true) {
+                $methodRaw === '' => null,
+                str_contains($methodRaw, 'shop') => JobOrderItem::SIZING_SHOP,
+                str_contains($methodRaw, 'custom') || str_contains($methodRaw, 'measure') => JobOrderItem::SIZING_CUSTOM,
+                str_contains($methodRaw, 'standard') => JobOrderItem::SIZING_STANDARD,
+                default => 'unknown',
             };
+            if ($rowMethod === 'unknown') {
+                $rowErrors[] = ['field' => 'sizing_method', 'message' => "Sizing method \"{$methodRaw}\" is not one we know. Use ".implode(', ', array_filter([$ways['standard'] ? self::METHOD_STANDARD : null, $ways['measure'] ? self::METHOD_MEASURE : null, self::METHOD_SHOP])).'.'];
+            }
+            $cutSizes = $ways['standard'] ? StandardSizeCharts::sizesForCut($standards['standard_size_chart'], $cut) : [];
+            $cutSizeList = $cutSizes === [] ? 'none for this cut' : implode(', ', $cutSizes);
+            $pieces = $part === 'both' ? ['top' => [$sizeRaw, 'size'], 'bottom' => [$bottomRaw, 'bottom_size']] : [$part => [$sizeRaw, 'size']];
 
-            $canonicalSize = null;
-            $canonicalBottom = null;
+            $labels = [];
+            $kinds = [];
+            foreach ($pieces as $piece => [$label, $column]) {
+                $low = mb_strtolower($label);
+                $kind = match (true) {
+                    $low === 'custom fit' => JobOrderItem::SIZING_CUSTOM,
+                    in_array($low, ['measure at shop', 'to be measured'], true) => JobOrderItem::SIZING_SHOP,
+                    $label !== '' => JobOrderItem::SIZING_STANDARD,
+                    $rowMethod !== null && $rowMethod !== 'unknown' => $rowMethod,
+                    $hasAnyMetric => JobOrderItem::SIZING_CUSTOM,
+                    default => $ways['standard'] ? JobOrderItem::SIZING_STANDARD : ($ways['measure'] ? JobOrderItem::SIZING_CUSTOM : JobOrderItem::SIZING_SHOP),
+                };
+                $pieceWord = $part === 'both' ? $piece : $partWord;
+                $kinds[$piece] = $kind;
 
-            if ($method === JobOrderItem::SIZING_STANDARD) {
-                $norm = $allowedSizesMap[mb_strtolower($sizeRaw)] ?? null;
-                if (! $norm) {
-                    $allowedList = implode(', ', $standards['available_sizes']);
-                    $rowErrors[] = ['field' => 'size', 'message' => $sizeRaw === '' ? "Standard size is required (allowed: {$allowedList})." : "Invalid standard size \"{$sizeRaw}\" (allowed: {$allowedList})."];
-                } else {
-                    $canonicalSize = $norm;
-                }
-
-                if ($part === 'both') {
-                    $bRaw = $bottomRaw !== '' ? $bottomRaw : $sizeRaw;
-                    $bNorm = $allowedSizesMap[mb_strtolower($bRaw)] ?? null;
-                    if (! $bNorm) {
-                        $rowErrors[] = ['field' => 'bottom_size', 'message' => "Invalid bottom size \"{$bRaw}\"."];
+                if ($kind === JobOrderItem::SIZING_STANDARD) {
+                    if (! $ways['standard']) {
+                        $rowErrors[] = ['field' => $column, 'message' => "This service has no size chart, so the {$pieceWord} can't take a size. Type the measurements, or choose Measure at shop."];
                     } else {
-                        $canonicalBottom = $bNorm;
+                        $match = collect($cutSizes)->first(fn ($s) => strcasecmp($s, $label) === 0);
+                        if ($match === null) {
+                            $sizeName = $part === 'both' ? ucfirst($piece).' size' : 'Size';
+                            $rowErrors[] = ['field' => $column, 'message' => $label === ''
+                                ? "{$sizeName} is missing. Pick one from the shop's chart for {$cut} ({$cutSizeList})."
+                                : "{$sizeName} \"{$label}\" is not on the shop's chart for {$cut} ({$cutSizeList})."];
+                        } else {
+                            $labels[$piece] = $match;
+                        }
                     }
+                } elseif ($kind === JobOrderItem::SIZING_CUSTOM) {
+                    if (! $ways['measure']) {
+                        $rowErrors[] = ['field' => $column, 'message' => $ways['standard']
+                            ? "This service takes sizes from the shop's chart only ({$sizeList})."
+                            : 'The shop takes the measurements for this service. Choose Measure at shop.'];
+                    }
+                    $labels[$piece] = JobOrder::CUSTOM_SIZE;
+                } else {
+                    $labels[$piece] = JobOrder::SHOP_SIZED;
                 }
-            } elseif ($method === JobOrderItem::SIZING_CUSTOM) {
-                $canonicalSize = JobOrder::CUSTOM_SIZE;
-                if ($part === 'both') {
-                    $canonicalBottom = JobOrder::CUSTOM_SIZE;
-                }
+            }
 
-                // Enforce only relevant body measurements for the chosen part!
-                $requiredKeys = self::requiredMetricsForPart($config, $part);
+            // The required measurements of each measured piece only (a chart top with a measured bottom is only asked
+            // for the bottom's).
+            $measuredPieces = array_keys(array_filter($kinds, fn ($k) => $k === JobOrderItem::SIZING_CUSTOM));
+            if ($measuredPieces !== [] && $ways['measure']) {
+                $requiredPart = count($measuredPieces) > 1 ? 'both' : $measuredPieces[0];
+                $measuredWord = $part === 'both' && count($measuredPieces) === 1 ? $measuredPieces[0] : $partWord;
                 $missing = [];
-                foreach ($requiredKeys as $reqKey) {
-                    $val = trim((string) ($metrics[$reqKey] ?? ''));
-                    if ($val === '') {
-                        $missing[] = $reqKey;
+                foreach (self::requiredMetricsForPart($config, $requiredPart) as $reqKey) {
+                    if (! isset($metrics[$reqKey])) {
+                        $missing[] = $fieldLabels[$reqKey] ?? $reqKey;
                     }
                 }
                 if ($missing !== []) {
-                    $rowErrors[] = ['field' => 'metrics', 'message' => 'Missing required '.strtoupper($part).' measurements: '.implode(', ', $missing).'.'];
+                    $rowErrors[] = ['field' => 'metrics', 'message' => "Missing measurements for the {$measuredWord}: ".implode(', ', $missing).'.'];
+                } elseif (! $hasAnyMetric) {
+                    $rowErrors[] = ['field' => 'metrics', 'message' => "Type at least one measurement for the {$measuredWord}."];
                 }
+            }
 
-                foreach ($metrics as $mk => $mv) {
-                    $mvTrim = trim((string) $mv);
-                    if ($mvTrim === '') {
-                        continue;
-                    }
-                    if (! is_numeric($mvTrim) || (float) $mvTrim <= 0 || (float) $mvTrim > $maxVal) {
-                        $rowErrors[] = ['field' => "metrics.{$mk}", 'message' => "Invalid {$mk} value \"{$mvTrim}\" (must be 0.1–{$maxVal} {$unit})."];
-                    }
-                }
+            // The line's own sizing way: measured when any piece is, the shop's when every piece is, else the chart.
+            $method = in_array(JobOrderItem::SIZING_CUSTOM, $kinds, true) ? JobOrderItem::SIZING_CUSTOM
+                : (array_unique(array_values($kinds)) === [JobOrderItem::SIZING_SHOP] ? JobOrderItem::SIZING_SHOP : JobOrderItem::SIZING_STANDARD);
+            $canonicalSize = $part === 'both' ? ($labels['top'] ?? null) : ($labels[$part] ?? null);
+            $canonicalBottom = $part === 'both' ? ($labels['bottom'] ?? null) : null;
 
-                if (! $hasAnyMetric && $missing === []) {
-                    $rowErrors[] = ['field' => 'metrics', 'message' => 'Custom Fit requires at least one body measurement value.'];
-                }
-            } else {
-                $canonicalSize = JobOrder::SHOP_SIZED;
-                if ($part === 'both') {
-                    $canonicalBottom = JobOrder::SHOP_SIZED;
+            // Any measurement that was typed must be a real number, whatever the sizing way.
+            foreach ($metrics as $mk => $mv) {
+                $mvTrim = trim((string) $mv);
+                if (! is_numeric($mvTrim) || (float) $mvTrim <= 0 || (float) $mvTrim > $maxVal) {
+                    $label = $fieldLabels[$mk] ?? $mk;
+                    $rowErrors[] = ['field' => "metrics.{$mk}", 'message' => "{$label} \"{$mvTrim}\" is not a measurement. Type a number from 0.1 to {$maxVal} ({$unit})."];
+                } else {
+                    $metrics[$mk] = (string) (0 + $mvTrim);
                 }
             }
 
@@ -327,7 +403,7 @@ final class RosterImportService
                 continue;
             }
 
-            $metricsPayload = array_filter($metrics, fn ($v) => trim((string) $v) !== '');
+            $metricsPayload = $metrics;
             if ($metricsPayload !== []) {
                 $metricsPayload['unit'] = $unit;
             }
@@ -366,7 +442,7 @@ final class RosterImportService
                 'row' => 0,
                 'recipient_name' => 'Import',
                 'field' => 'quantity',
-                'message' => "This service requires a minimum order quantity of {$minimumQuantity}; {$totalUnits} was detected.",
+                'message' => 'This service needs at least '.number_format($minimumQuantity).'. The list has '.number_format($totalUnits).'.',
             ];
         }
 
@@ -391,6 +467,13 @@ final class RosterImportService
                 'size_breakdown' => $sizeCounts,
                 'cut_breakdown' => $cutCounts,
                 'method_breakdown' => $methodCounts,
+                // Per part, cut and size, chart sizes apart from measured ones (the same shape the order page shows).
+                'sizes' => SizeSummary::fromLines(
+                    array_merge(...array_map(fn ($r) => $r['items'], $validRows ?: [['items' => []]])),
+                    $service,
+                    $store,
+                    count($validRows),
+                ),
             ],
         ]);
     }
@@ -409,12 +492,12 @@ final class RosterImportService
         $handle = fopen('php://temp', 'r+');
         fputcsv($handle, ['Row', 'Recipient Name', 'Field', 'Error']);
         foreach ((array) ($import->errors_summary ?? []) as $err) {
-            fputcsv($handle, [
+            fputcsv($handle, self::csvSafe([
                 $err['row'] ?? '',
                 $err['recipient_name'] ?? '',
                 $err['field'] ?? '',
                 $err['message'] ?? '',
-            ]);
+            ]));
         }
         rewind($handle);
         $csv = stream_get_contents($handle);
@@ -449,7 +532,7 @@ final class RosterImportService
                                 $metricsList[] = "{$k}: {$v}";
                             }
                         }
-                        fputcsv($handle, [
+                        fputcsv($handle, self::csvSafe([
                             $item->recipient ? ((int) $item->recipient->sort_order + 1) : $index,
                             $item->recipient?->name ?? 'Customer',
                             $item->cut ?: ($item->recipient?->cut ?: 'Unisex'),
@@ -465,12 +548,12 @@ final class RosterImportService
                             number_format((float) $item->unit_price, 2, '.', ''),
                             number_format((float) $item->line_total, 2, '.', ''),
                             $item->notes ?? '',
-                        ]);
+                        ]));
                     }
                 });
         } else {
             foreach ((array) ($job->custom_order_data['team_roster'] ?? []) as $i => $r) {
-                fputcsv($handle, [
+                fputcsv($handle, self::csvSafe([
                     $i + 1,
                     $r['name'] ?? $r['player_name'] ?? 'Person '.($i + 1),
                     $r['cut'] ?? 'Unisex',
@@ -486,7 +569,7 @@ final class RosterImportService
                     '',
                     '',
                     $r['remarks'] ?? '',
-                ]);
+                ]));
             }
         }
 
@@ -497,41 +580,96 @@ final class RosterImportService
         return (string) $csv;
     }
 
-    /** "Men's", "mens", "MEN" → "men": how two spellings of a cut are compared. */
-    private static function cutKey(string $cut): string
+    /**
+     * A row for a CSV the shop opens in Excel. Text a customer typed that starts with =, +, -, @ or a tab could run as a
+     * formula there, so it gets a leading apostrophe and shows as plain text.
+     */
+    private static function csvSafe(array $cells): array
     {
-        $k = preg_replace('/[^a-z]/', '', mb_strtolower($cut));
+        return array_map(
+            fn ($v) => is_string($v) && $v !== '' && in_array($v[0], ['=', '+', '-', '@', "\t", "\r"], true) ? "'".$v : $v,
+            $cells,
+        );
+    }
 
-        return match ($k) {
-            'men', 'mens', 'male' => 'men',
-            'ladies', 'lady', 'women', 'womens', 'female' => 'ladies',
-            'kid', 'kids', 'children', 'child' => 'kids',
-            default => $k,
+    /** Which sizing ways a file may use: a size from the shop's chart, typed measurements, or neither (sized at the shop). */
+    private static function sizingWays(array $config, array $sizes): array
+    {
+        $sizing = (array) ($config['sizing'] ?? ['custom']);
+
+        return [
+            'standard' => in_array('standard', $sizing, true) && $sizes !== [],
+            'measure' => ($config['profile'] ?? 'none') !== 'none' && in_array('custom', $sizing, true) && ! empty($config['fields']),
+        ];
+    }
+
+    /** The part of the outfit one option makes: what the option says it covers, else what the service measures. */
+    private static function partOf(?ServicePricing $option, array $config): string
+    {
+        if ($option && in_array($option->covers, ServicePricing::COVERS, true)) {
+            return $option->covers;
+        }
+
+        return match ($config['profile'] ?? 'none') {
+            'top' => 'top',
+            'bottom' => 'bottom',
+            'top_bottom' => 'both',
+            default => 'one_piece',
         };
     }
 
+    /** "the top", "the bottom", "the top and bottom", "the garment" in messages. */
+    private static function partWord(string $part): string
+    {
+        return match ($part) {
+            'top' => 'top',
+            'bottom' => 'bottom',
+            'both' => 'top and bottom',
+            default => 'garment',
+        };
+    }
+
+    /**
+     * The shop's measurements (required and optional) that belong to one part. On a service that makes both a top and a
+     * bottom, waist and hips belong to the bottom, so a top-only person is never asked for them.
+     */
+    private static function keptKeysForPart(array $config, string $part): array
+    {
+        $fields = array_keys((array) ($config['fields'] ?? []));
+        $profile = $config['profile'] ?? 'none';
+
+        return array_values(match (true) {
+            $part === 'bottom' => array_intersect($fields, MeasurementTemplates::keysFor('bottom')),
+            $part === 'top' && $profile === 'top_bottom' => array_diff(array_intersect($fields, MeasurementTemplates::keysFor('top')), ['waist', 'hips']),
+            $part === 'top' && $profile === 'bottom' => array_intersect($fields, MeasurementTemplates::keysFor('top')),
+            default => $fields,
+        });
+    }
+
+    /** The required measurements of one part. */
     private static function requiredMetricsForPart(array $config, string $part): array
     {
-        $topKeys = MeasurementTemplates::keysFor('top');
-        $bottomKeys = MeasurementTemplates::keysFor('bottom');
-        $fields = (array) ($config['fields'] ?? []);
-        $required = [];
-        foreach ($fields as $key => $rule) {
-            if ($rule !== 'required') {
-                continue;
-            }
-            $isTop = in_array($key, $topKeys, true);
-            $isBottom = in_array($key, $bottomKeys, true);
-            if ($part === 'top' && ! ($isTop && ! ($key === 'waist' || $key === 'hips'))) {
-                continue;
-            }
-            if ($part === 'bottom' && ! $isBottom) {
-                continue;
-            }
-            $required[] = $key;
-        }
+        return array_values(array_filter(
+            self::keptKeysForPart($config, $part),
+            fn ($key) => ($config['fields'][$key] ?? null) === 'required',
+        ));
+    }
 
-        return $required;
+    /** The template's measurement columns for one part: the required ones, or the optional ones when none is required. */
+    private static function columnKeysForPart(array $config, string $part): array
+    {
+        return self::requiredMetricsForPart($config, $part) ?: self::keptKeysForPart($config, $part);
+    }
+
+    /** Which part a measurement column is for (top, bottom, or other = the whole garment), for the file's notes. */
+    private static function columnPart(array $config, string $key, array $parts): string
+    {
+        return match ($config['profile'] ?? 'none') {
+            'top' => 'top',
+            'bottom' => 'bottom',
+            'top_bottom' => in_array($key, self::keptKeysForPart($config, 'top'), true) ? 'top' : 'bottom',
+            default => count($parts) === 1 && in_array($parts[0], ['top', 'bottom'], true) ? $parts[0] : 'other',
+        };
     }
 
     private static function fieldLabelsMap(): array
@@ -567,6 +705,8 @@ final class RosterImportService
             'fit method' => 'sizing_method',
             'top / primary size' => 'size',
             'primary size' => 'size',
+            'what they get' => 'option',
+            'gets' => 'option',
             'top size' => 'size',
             'size' => 'size',
             'bottom size' => 'bottom_size',
@@ -586,8 +726,8 @@ final class RosterImportService
         $map['hips'] = 'metric:hips';
         $map['shoulders'] = 'metric:shoulders';
         $map['shoulder width'] = 'metric:shoulders';
-        $map['sleeve'] = 'metric:sleeve_length';
-        $map['sleeve length'] = 'metric:sleeve_length';
+        $map['sleeve'] = 'metric:sleeve';
+        $map['sleeve length'] = 'metric:sleeve';
         $map['top length'] = 'metric:top_length';
         $map['shirt length'] = 'metric:top_length';
         $map['pants length'] = 'metric:pants_length';
@@ -613,7 +753,8 @@ final class RosterImportService
             if (is_array($val)) {
                 continue;
             }
-            $normKey = mb_strtolower(trim((string) $rawKey));
+            // "Chest (in) *" and "chest" are the same column: case, a required star and the unit are ignored.
+            $normKey = trim(rtrim(mb_strtolower(trim((string) $rawKey)), '* '));
             $cleanKey = preg_replace('/\s*\((in|cm)\)\s*$/i', '', $normKey);
             $target = $fieldMap[$normKey] ?? $fieldMap[$cleanKey] ?? $rawKey;
 
@@ -647,26 +788,53 @@ final class RosterImportService
         return null;
     }
 
-    private static function buildSampleRows(array $columns, ?ServicePricing $defaultOption, bool $hasBottom): array
+    /**
+     * Two example rows that pass the import as they are: one sized from the chart (when the shop has one) and one with
+     * measurements (when the service takes them). Only the file's own columns are filled.
+     */
+    private static function buildSampleRows(array $columns, ?ServicePricing $option, array $sizes): array
     {
-        $optLabel = $defaultOption?->label ?: 'Standard Item';
-        $row1 = ['name' => 'Ana Santos', 'option' => $optLabel, 'quantity' => 2, 'cut' => "Ladies'", 'sizing_method' => 'Standard Size', 'size' => 'M', 'bottom_size' => $hasBottom ? 'M' : '', 'notes' => ''];
-        $row2 = ['name' => 'Carlo Reyes', 'option' => $optLabel, 'quantity' => 1, 'cut' => "Men's", 'sizing_method' => 'Custom Fit', 'size' => 'Custom Fit', 'bottom_size' => $hasBottom ? 'Custom Fit' : '', 'notes' => ''];
+        $keys = array_column($columns, 'key');
+        $methods = [];
         foreach ($columns as $c) {
-            if (str_starts_with($c['key'], 'metric:')) {
-                $row2[$c['key']] = match ($c['metric_key'] ?? '') {
-                    'chest' => 40,
-                    'waist' => 33,
-                    'hips' => 40,
-                    'shoulders' => 18,
-                    'top_length' => 27,
-                    'pants_length' => 40,
-                    default => 16,
-                };
+            if ($c['key'] === 'sizing_method') {
+                $methods = $c['options'] ?? [];
             }
         }
+        $canStandard = in_array('size', $keys, true);
+        $canMeasure = in_array(self::METHOD_MEASURE, $methods, true);
+        $size = $sizes[intdiv(count($sizes), 2)] ?? 'M';
+        $unitIsCm = collect($columns)->contains(fn ($c) => str_ends_with((string) $c['label'], '(cm)'));
 
-        return [$row1, $row2];
+        $base = fn (string $name, string $cut) => array_filter([
+            'name' => $name,
+            'option' => in_array('option', $keys, true) ? ($option?->label ?? '') : null,
+            'quantity' => 1,
+            'cut' => $cut,
+        ], fn ($v) => $v !== null);
+
+        $chartRow = $base('Ana Santos', "Ladies'") + array_filter([
+            'sizing_method' => self::METHOD_STANDARD,
+            'size' => $size,
+            'bottom_size' => in_array('bottom_size', $keys, true) ? $size : null,
+        ], fn ($v) => $v !== null);
+
+        $measureRow = $base('Carlo Reyes', "Men's") + ['sizing_method' => self::METHOD_MEASURE];
+        foreach ($columns as $c) {
+            if (! str_starts_with($c['key'], 'metric:')) {
+                continue;
+            }
+            $inches = match ($c['metric_key'] ?? '') {
+                'chest' => 40, 'waist' => 32, 'hips' => 38, 'shoulders' => 17, 'top_length' => 28, 'sleeve' => 24,
+                'neck' => 15, 'inseam' => 30, 'pants_length' => 40, 'thigh' => 22, 'leg_opening' => 8, default => 16,
+            };
+            $measureRow[$c['key']] = $unitIsCm ? round($inches * 2.54) : $inches;
+        }
+
+        return array_values(array_filter([
+            $canStandard ? $chartRow : null,
+            $canMeasure ? $measureRow : null,
+        ])) ?: [$base('Ana Santos', "Ladies'") + ['sizing_method' => self::METHOD_SHOP]];
     }
 
     private static function parseCsv(string $path): array

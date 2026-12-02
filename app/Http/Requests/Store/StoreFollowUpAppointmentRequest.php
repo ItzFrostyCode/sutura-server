@@ -10,8 +10,7 @@ use Illuminate\Validation\Rule;
  * Deliberately narrower than StoreAppointmentRequest — Staff may create an
  * operational follow-up visit (consultation, measurement, alteration or other)
  * without the full owner/manager booking form's fields (payment_method,
- * answers, priority, etc.). See docs/CUSTOMER-WORKFLOW.md §7.4,
- * docs/STAFF-WORKFLOW.md §17.
+ * answers, priority, etc.).
  */
 class StoreFollowUpAppointmentRequest extends FormRequest
 {

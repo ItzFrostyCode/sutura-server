@@ -14,6 +14,27 @@ use Illuminate\Http\Request;
  */
 trait ChecksOrderAccess
 {
+    /**
+     * Branch managers/staff pinned to a branch may only act on job orders
+     * that belong to that same branch (store_owner is unrestricted). Jobs or
+     * users with no branch assigned (single-branch stores) are never blocked.
+     */
+    protected function branchAccessDenied(Request $request, JobOrder $jobOrder): ?JsonResponse
+    {
+        $user = $request->user();
+        if ($user->hasRole('store_owner')) {
+            return null;
+        }
+
+        $userBranchId = $user->staffProfile->store_branch_id ?? null;
+
+        if ($userBranchId && $jobOrder->store_branch_id && (int) $userBranchId !== (int) $jobOrder->store_branch_id) {
+            return response()->json(['success' => false, 'message' => 'This job order belongs to a different branch.'], 403);
+        }
+
+        return null;
+    }
+
     protected function orderAccessDenied(Request $request, Store $store, JobOrder $job): ?JsonResponse
     {
         if ($job->store_id !== $store->id) {
